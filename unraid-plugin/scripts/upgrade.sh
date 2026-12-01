@@ -3,7 +3,7 @@
 # because restore.sh, retention.sh and auto-upgrade.sh use upgrade_dir when they load.
 # From fluxerctl: project_dir, plugin_dir, lock_file, fail (which also sets upgrade_failure),
 # notify_failure, env_value, check_runtime, check_project_ownership, project_real_path,
-# project_privacy_error and managed_ingress_known.
+# project_privacy_error, enter_project_dir, check_project_dir_entered and managed_ingress_known.
 # Unraid runs only the Linux branch of each $OSTYPE check. The other branches are untested.
 # shellcheck disable=SC2154
 
@@ -241,6 +241,9 @@ upgrade_info() {
     error=$(upgrade_layout_error)
     if [[ -z "$error" ]]; then error=$(upgrade_file_error); fi
     if [[ -z "$error" ]]; then error=$(upgrade_env_error); fi
+    # The upgrade refuses these cases before it stops Fluxer. Do not offer it until they are fixed.
+    if [[ -z "$error" ]]; then error=$(upgrade_start_first_error); fi
+    if [[ -z "$error" ]]; then error=$(project_privacy_error); fi
     if [[ -n "$error" ]]; then
       state=unavailable
       message=$error
@@ -262,12 +265,24 @@ upgrade_info() {
      backup: ($previous.backup // null), request_id: ($previous.request_id // null)}'
 }
 
+# Prints what Start must apply before the upgrade. Start installs a newer managed ingress file,
+# which can change the Compose layout, and applies saved Cloudflare tokens.
+upgrade_start_first_error() {
+  if ! cmp -s -- "$upgrade_bundle/compose.ingress.yml" "$project_dir/compose.ingress.yml"; then
+    printf '%s' 'Select Start Fluxer to update the managed ingress file before you upgrade.'
+  elif [[ -e "$project_dir/.cloudflare-tokens-changed" ]]; then
+    printf '%s' 'Select Start Fluxer to apply the saved Cloudflare tokens before you upgrade.'
+  fi
+  return 0
+}
+
+# The upgrade runs this inside the entered project folder.
 check_backup_source() {
   local symlink error
-  symlink=$(find "$project_dir" -type l -print -quit 2>/dev/null) || upgrade_fail 'Cannot check the project backup paths.'
+  symlink=$(find . -type l -print -quit 2>/dev/null) || upgrade_fail 'Cannot check the project backup paths.'
   [[ -z "$symlink" ]] || upgrade_fail 'The project contains a symbolic link. Back up the linked data and use the manual upgrade guide.'
   # The upgrade runs the project files as root, and the backup keeps their owners.
-  error=$(project_privacy_error)
+  error=$(project_privacy_error entered)
   [[ -z "$error" ]] || upgrade_fail "$error"
 }
 
@@ -410,6 +425,7 @@ cleanup_upgrade() {
       auto_upgrade_record_attempt "$upgrade_target"
     fi
     if [[ "$upgrade_scheduled" == true ]]; then
+      auto_upgrade_log "Failed. $upgrade_failure"
       notify_failure 'Fluxer scheduled upgrade failed' "$upgrade_failure"
     fi
   fi
@@ -467,10 +483,11 @@ remove_previous_images() {
   return 0
 }
 
+# The upgrade runs this inside the entered project folder.
 install_upgrade_file() {
   local path=$1 temporary
-  temporary=$(mktemp "$project_dir/.fluxer-upgrade-file-XXXXXX") || return 1
-  if ! cat -- "$upgrade_stage/$path" > "$temporary" || ! mv -f -- "$temporary" "$project_dir/$path"; then
+  temporary=$(mktemp ./.fluxer-upgrade-file-XXXXXX) || return 1
+  if ! cat -- "$upgrade_stage/$path" > "$temporary" || ! mv -f -- "$temporary" "$path"; then
     rm -f -- "$temporary"
     return 1
   fi
@@ -519,16 +536,18 @@ run_upgrade() {
   [[ -z "$error" ]] || upgrade_fail "$error"
   error=$(upgrade_env_error)
   [[ -z "$error" ]] || upgrade_fail "$error"
+  error=$(upgrade_start_first_error)
+  [[ -z "$error" ]] || upgrade_fail "$error"
+  # From here on, the upgrade uses the project folder that it checked, through relative paths.
+  enter_project_dir
   check_backup_source
   check_runtime
   check_project_ownership
   check_container_compose_files
   for path in cloudflare-dns-token cloudflare-tunnel-token; do
-    [[ -s "$project_dir/secrets/$path" ]] || upgrade_fail 'Save both Cloudflare tokens before you upgrade Fluxer.'
+    [[ -s "secrets/$path" ]] || upgrade_fail 'Save both Cloudflare tokens before you upgrade Fluxer.'
   done
-  [[ ! -e "$project_dir/.cloudflare-tokens-changed" ]] ||
-    upgrade_fail 'Select Start Fluxer to apply the saved Cloudflare tokens before you upgrade.'
-  env_digest=$(sha256sum < "$project_dir/.env") || upgrade_fail 'Cannot check the saved instance settings.'
+  env_digest=$(sha256sum < .env) || upgrade_fail 'Cannot check the saved instance settings.'
   env_digest=${env_digest%% *}
 
   upgrade_stage=$(mktemp -d "$upgrade_dir/stage-XXXXXX") || upgrade_fail 'Cannot create the upgrade staging folder.'
@@ -539,7 +558,6 @@ run_upgrade() {
       upgrade_fail 'A staged release file does not match the upgrade manifest. Refresh the upgrade details.'
   done
   for path in "${upgrade_compose_files[@]}"; do candidate_args+=(-f "$upgrade_stage/$path"); done
-  cd -- "$project_dir" || upgrade_fail 'Cannot open the project folder.'
   docker compose config --format json > "$upgrade_stage/current.json" 2>/dev/null ||
     upgrade_fail 'The current Compose configuration failed validation.'
   docker compose "${candidate_args[@]}" config --format json > "$upgrade_stage/candidate.json" 2>/dev/null ||
@@ -551,9 +569,6 @@ run_upgrade() {
   if ! jq -es 'def layout: {name, services: (.services | keys), volumes, networks,
     mounts: (.services | map_values({volumes, ports}))}; (.[0] | layout) == (.[1] | layout)' \
     "$upgrade_stage/current.json" "$upgrade_stage/candidate.json" >/dev/null 2>&1; then
-    # A new managed ingress file can change the layout. Start installs it without an upgrade.
-    cmp -s -- "$upgrade_bundle/compose.ingress.yml" "$project_dir/compose.ingress.yml" ||
-      upgrade_fail 'Select Start Fluxer to update the managed ingress file, then retry the upgrade.'
     upgrade_fail 'The bundled upgrade changes the Compose layout. Use the manual upgrade guide.'
   fi
   upgrade_old_images=$(jq -nr --slurpfile current "$upgrade_stage/current.json" --slurpfile candidate "$upgrade_stage/candidate.json" '
@@ -565,13 +580,14 @@ run_upgrade() {
     upgrade_fail 'Cannot download all images for the bundled release.'
   error=$(upgrade_file_error)
   [[ -z "$error" ]] || upgrade_fail "$error"
-  upgrade_hash_matches "$project_dir/.env" "$env_digest" || upgrade_fail 'The instance settings changed during preflight. Retry the upgrade.'
+  upgrade_hash_matches .env "$env_digest" || upgrade_fail 'The instance settings changed during preflight. Retry the upgrade.'
   if [[ "$upgrade_scheduled" == true ]] && ! auto_upgrade_stack_running; then
     upgrade_fail 'The project stopped while the scheduled upgrade downloaded images.'
   fi
-  check_copy_space "$project_dir" 'The local backup'
+  check_copy_space . 'The local backup'
   upgrade_backup_dir=$(mktemp -d "$upgrade_dir/.backup-XXXXXX") || upgrade_fail 'Cannot create the backup folder.'
   write_upgrade_status running stopping 'Stopping Fluxer for a consistent backup.'
+  check_project_dir_entered
   upgrade_stop_started=true
   docker compose stop --timeout "$upgrade_stop_timeout" >/dev/null 2>&1 ||
     upgrade_fail 'Cannot stop all Fluxer services for the backup.'
@@ -580,7 +596,7 @@ run_upgrade() {
   [[ -z "$running" ]] || upgrade_fail 'Some Fluxer containers still run. Check them before you retry.'
   check_backup_source
   write_upgrade_status running backing_up 'Copying the stopped project and its data.'
-  cp -a -- "$project_dir" "$upgrade_backup_dir/project" >/dev/null 2>&1 ||
+  cp -a -- . "$upgrade_backup_dir/project" >/dev/null 2>&1 ||
     upgrade_fail 'Cannot copy the full project. Check available space before you retry.'
   # The complete copy moves from .backup-XXXXXX to backup-XXXXXX. Restore and retention list only backup-*.
   backup_final="$upgrade_dir/${upgrade_backup_dir##*/.}"
@@ -602,14 +618,15 @@ run_upgrade() {
   upgrade_files_started=true
   for index in "${!upgrade_paths[@]}"; do
     path=${upgrade_paths[$index]}
-    # Replace each file that differs from the bundled release. The file checks allow only the source
-    # release and, for ingress, the bundled file or an older managed file.
-    if [[ "$path" != UPSTREAM.json ]] && ! upgrade_hash_matches "$project_dir/$path" "${upgrade_next_hashes[$index]}"; then
+    # Replace each file that differs from the bundled release. The checks allow only the source
+    # release and, for ingress, the bundled file.
+    if [[ "$path" != UPSTREAM.json ]] && ! upgrade_hash_matches "$path" "${upgrade_next_hashes[$index]}"; then
       install_upgrade_file "$path" || upgrade_fail 'Cannot replace a managed release file.'
     fi
   done
   write_upgrade_status running starting 'Starting the new Fluxer release and waiting for container health checks.'
   sync_upgrade_storage "$project_dir" "$upgrade_dir"
+  check_project_dir_entered
   upgrade_launch_started=true
   docker compose up -d --pull never --wait --wait-timeout "$upgrade_wait_timeout" >/dev/null 2>&1 ||
     upgrade_fail 'The new release did not start and pass its container health checks.'
@@ -623,4 +640,5 @@ run_upgrade() {
   # A restore of an older backup downloads its images again.
   remove_previous_images
   printf '%s\n' 'The Fluxer upgrade completed.'
+  if [[ "$upgrade_scheduled" == true ]]; then auto_upgrade_log "Completed the upgrade to $upgrade_target."; fi
 }

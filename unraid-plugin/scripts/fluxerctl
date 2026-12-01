@@ -101,30 +101,55 @@ check_project_ownership() {
 }
 # Prints why other users could change the project. The controller runs its files as root.
 # Containers own the folders inside data/. Everything else must belong to this user.
+# Run it in a subshell. With the argument entered, it checks the current folder, not the path.
 project_privacy_error() {
-  local found folder
+  local found folder owner
   if [[ -L "$project_dir" || ! -d "$project_dir" ]]; then
     printf 'The Fluxer project folder %s must be a folder, not a symbolic link.' "$project_dir"
     return 0
   fi
-  found=$(cd -- "$project_dir" && find . -path './data/*' -prune -o -type l -print -quit 2>/dev/null) || found=''
+  if [[ "${1:-}" != entered ]]; then
+    cd -- "$project_dir" 2>/dev/null || { printf 'Cannot check the project folder.'; return 0; }
+  fi
+  found=$(find . -path './data/*' -prune -o -type l -print -quit 2>/dev/null) || found=''
   if [[ -n "$found" ]]; then
     printf 'The Fluxer project folder contains a symbolic link: %s. Replace the link with the file or folder it points to, then retry.' "$project_dir/${found#./}"
     return 0
   fi
-  if found=$(cd -- "$project_dir" && find . -path './data/*' -prune -o \( ! -user "$(id -u)" -o -perm -0020 -o -perm -0002 -o \
+  if found=$(find . -path './data/*' -prune -o \( ! -user "$(id -u)" -o -perm -0020 -o -perm -0002 -o \
     \( \( -path ./.env -o -path ./secrets -o -path './secrets/*' \) \( -perm -0040 -o -perm -0010 -o -perm -0004 -o -perm -0001 \) \) \) \
     -print -quit 2>/dev/null) && [[ -z "$found" ]]; then
     return 0
   fi
   printf -v folder '%q' "$project_dir"
-  printf 'Other users can read or change files in the Fluxer project folder. Fix the permissions in the Unraid terminal with this command, then retry: cd %s && find . -path '\''./data/*'\'' -prune -o -exec chown -h %s {} + -exec chmod go-w {} + && chmod -R go-rwx .env secrets' \
-    "$folder" "$(id -un):$(id -gn)"
+  owner="$(id -un):$(id -gn)"
+  # The fix runs while other users can still change the folder. Each find step closes a folder
+  # before it reads the folder, and it skips symbolic links, so the commands stay inside the project.
+  # Traefik ignores a certificate file that other users can read.
+  printf 'Other users can read or change files in the Fluxer project folder. Fix the permissions in the Unraid terminal with this command, then retry: cd %s && find . -path '\''./data/*'\'' -prune -o ! -type l -exec chown %s {} %s -exec chmod go-w {} %s && find .env secrets ! -type l -exec chmod go-rwx {} %s' \
+    "$folder" "$owner" '\;' '\;' '\;'
+  if [[ -d data/traefik-acme && ! -L data/traefik-acme ]]; then
+    printf ' && find data/traefik-acme -maxdepth 1 ! -type l -exec chown %s {} %s -exec chmod u=rwX,go= {} %s' "$owner" '\;' '\;'
+  fi
 }
 check_project_privacy() {
   local error
-  error=$(project_privacy_error)
+  error=$(project_privacy_error "$@")
   [[ -z "$error" ]] || fail "$error"
+}
+# Start, the upgrade and setup run project files as root. Another user who can write to the parent
+# folder could swap in another folder at the same path after the check. So they enter the folder,
+# check that folder, and then use only relative paths.
+enter_project_dir() {
+  [[ -d "$project_dir" && ! -L "$project_dir" ]] || check_project_privacy
+  cd -- "$project_dir" || fail 'Cannot open the project folder.'
+  check_project_privacy entered
+  check_project_dir_entered
+}
+# Docker Compose finds its files by the path. Check again before Compose stops or starts the containers.
+check_project_dir_entered() {
+  [[ ! -L "$project_dir" && "$project_dir" -ef . ]] ||
+    fail 'The Fluxer project folder was moved or replaced during this operation. Check which users and containers can change the appdata share, then retry.'
 }
 # Traefik renews a certificate about 30 days before it expires. A certificate that expires sooner did not renew.
 certificate_warning_days=20
@@ -205,10 +230,10 @@ managed_ingress_known() {
   [[ "$1" =~ ^[0-9a-f]{64}$ && -f "$managed_ingress_list" && ! -L "$managed_ingress_list" ]] &&
     grep -qxF -- "$1" "$managed_ingress_list"
 }
+# Check and Start run these two functions inside the entered project folder.
 check_managed_ingress() {
-  local bundled current digest
+  local bundled current=compose.ingress.yml digest
   bundled="$plugin_dir/bundle/compose.ingress.yml"
-  current="$project_dir/compose.ingress.yml"
   [[ -f "$bundled" && ! -L "$bundled" ]] || fail 'The ingress bundle is missing or uses a symbolic link. Reinstall the Fluxer plugin.'
   [[ -f "$current" && ! -L "$current" ]] || fail 'The ingress file is missing or uses a symbolic link. Restore compose.ingress.yml before you start Fluxer.'
   cmp -s -- "$bundled" "$current" && return 0
@@ -218,12 +243,11 @@ check_managed_ingress() {
     fail "The ingress file has local changes. Back up compose.ingress.yml, replace it with the bundled copy at $bundled, then start Fluxer."
 }
 update_managed_ingress() {
-  local bundled current temporary
+  local bundled current=compose.ingress.yml temporary
   check_managed_ingress
   bundled="$plugin_dir/bundle/compose.ingress.yml"
-  current="$project_dir/compose.ingress.yml"
   cmp -s -- "$bundled" "$current" && return 0
-  temporary=$(mktemp "$project_dir/.compose.ingress.yml.XXXXXX") || fail 'Cannot create the temporary ingress file.'
+  temporary=$(mktemp ./.compose.ingress.yml.XXXXXX) || fail 'Cannot create the temporary ingress file.'
   if ! cat -- "$bundled" > "$temporary" || ! mv -f -- "$temporary" "$current"; then
     rm -f -- "$temporary"
     fail 'Cannot update the managed ingress file.'
@@ -309,8 +333,12 @@ action_info() {
     else . end'
 }
 run_start_script() {
-  local code=0 minutes unit=minutes
-  timeout --kill-after=60 "$start_timeout" bash start.sh || code=$?
+  local code=0 minutes unit=minutes foreground=()
+  # In a terminal, keep start.sh in the terminal's process group so that Ctrl-C stops it.
+  # The time limit then stops only start.sh, not the Docker Compose command that it runs.
+  if [[ -t 0 ]]; then foreground=(--foreground); fi
+  check_project_dir_entered
+  timeout "${foreground[@]}" --kill-after=60 "$start_timeout" bash start.sh || code=$?
   if (( code == 124 || code == 137 )); then
     minutes=$(( (start_timeout + 59) / 60 ))
     if (( minutes == 1 )); then unit=minute; fi
@@ -364,7 +392,7 @@ case "$action" in
       # Docker restarts containers that ran at a power loss. Stop them under the lock.
       action=autostart_recovery
     else
-      # Stop removes this marker, so a user stop is kept. Stop can also run during the wait, so check again.
+      # Stop removes this marker, so a user stop is kept. Stop can also run during these waits, so check again.
       [[ -f "$project_dir/.unraid-autostart" && -f "$project_dir/.env" ]] || exit 0
       for (( attempt=0; attempt<40; attempt++ )); do
         [[ -f "$project_dir/.unraid-autostart" ]] || exit 0
@@ -382,10 +410,10 @@ case "$action" in
     [[ -f "$project_dir/.env" ]] || fail 'Configure Fluxer before you start it.'
     check_runtime
     check_project_ownership
-    check_project_privacy
+    enter_project_dir
     check_managed_ingress
     for token in cloudflare-dns-token cloudflare-tunnel-token; do
-      [[ -s "$project_dir/secrets/$token" ]] || fail 'Save both Cloudflare tokens before you start Fluxer.'
+      [[ -s "secrets/$token" ]] || fail 'Save both Cloudflare tokens before you start Fluxer.'
     done
     printf '%s\n' 'Fluxer is ready to start.'
     exit 0
@@ -431,7 +459,12 @@ exec 9>"$lock_file"
 if ! flock -w 2 9; then
   case "$action" in
     retention_cleanup) retention_log 'Skipped. Another Fluxer operation is in progress.'; exit 0 ;;
-    auto_upgrade_run) exit 0 ;;
+    auto_upgrade_run)
+      if command -v jq >/dev/null && auto_upgrade_info | jq -e '.enabled' >/dev/null; then
+        auto_upgrade_log 'Skipped. Another Fluxer operation is in progress.'
+      fi
+      exit 0
+      ;;
   esac
   if [[ -n "$action_request_id" ]]; then
     action_started_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
@@ -439,6 +472,8 @@ if ! flock -w 2 9; then
   fi
   fail 'Another Fluxer operation is in progress. Wait for it to finish.'
 fi
+# A Stop that ran during the lock wait removed the marker. Keep Fluxer stopped.
+if [[ "$action_name" == autostart && "$action" == start && ! -f "$project_dir/.unraid-autostart" ]]; then exit 0; fi
 if [[ -n "$action_name" ]]; then begin_action; fi
 
 case "$action" in
@@ -458,9 +493,8 @@ case "$action" in
         fail 'Cannot make the empty project folder private.'
       fi
     fi
-    check_project_privacy
-    cp -R "$plugin_dir/bundle/." "$project_dir/"
-    cd "$project_dir"
+    enter_project_dir
+    cp -R "$plugin_dir/bundle/." .
     bash setup.sh "$1" "$2" "$3"
     printf '%s\n' 'Settings saved. The containers remain stopped until you click Start.'
     ;;
@@ -469,9 +503,8 @@ case "$action" in
     [[ -f "$project_dir/.env" ]] || fail 'Configure Fluxer before you start it.'
     check_runtime
     check_project_ownership
-    check_project_privacy
+    enter_project_dir
     update_managed_ingress
-    cd "$project_dir"
     # New proxy containers read the saved tokens. Only existing ones need a forced restart.
     proxy_containers=$(docker compose ps -a -q traefik cloudflared 2>/dev/null) || proxy_containers=''
     action_step='Docker Compose could not start Fluxer'

@@ -1,6 +1,7 @@
-# SHA256 digests of compose.ingress.yml files that earlier plugin releases shipped.
+# SHA256 digests of compose.ingress.yml files from earlier plugin releases and commits.
 # Start replaces a project file with one of these digests with the bundled file.
-# The guided upgrade accepts these files too. Add the old digest when compose.ingress.yml changes.
+# The upgrades ask for Start first. Add the old digest when compose.ingress.yml changes.
 c6e52a07f1512dc2aa023635a78e08bbb6723c9332d50eb22e76c570ff46dd0e
 496889bf2a90d982a39d100ad46b00e685467bd8c5d61de6ce9622feee9f060c
 fd605c33a3fe50f6bf670c73be3952f4714c691cad433cb6eedd61ca0a7a94e8
+0407e62c3338b2d9e470ffbfcea264bde04e5acea2dd84dc5cf45163ad5e081f

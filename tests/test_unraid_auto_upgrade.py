@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import unittest
 
@@ -33,6 +34,9 @@ if args == ['compose', 'config', '--services'] or (
 mock = Path(__file__).with_name('docker-base')
 os.execv(mock, [str(mock), *args])
 '''
+
+
+DATED = r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} Scheduled upgrade: "
 
 
 class UnraidAutomaticUpgradeTests(UnraidUpgradeFixture, unittest.TestCase):
@@ -76,7 +80,10 @@ class UnraidAutomaticUpgradeTests(UnraidUpgradeFixture, unittest.TestCase):
     def test_opt_in_applies_supported_release_when_required_services_are_running(self):
         self.enable()
         self.assert_no_upgrade()
-        self.success("auto_upgrade_run")
+        output = self.success("auto_upgrade_run")
+        # The log gets a dated result line, not only the upgrade's own output.
+        self.assertRegex(output, rf"^{DATED}Starting the upgrade to {TARGET}\.\n")
+        self.assertRegex(output, rf"\n{DATED}Completed the upgrade to {TARGET}\.\n$")
         self.assertEqual(self.info()["installed"], TARGET)
         self.assertEqual(self.auto_info(), {"enabled": True, "last_attempt": TARGET})
         self.assert_files(self.backup(), {**self.original, **self.preserved})
@@ -101,10 +108,15 @@ class UnraidAutomaticUpgradeTests(UnraidUpgradeFixture, unittest.TestCase):
                 self.assert_no_upgrade()
 
     def test_no_upgrade_during_other_maintenance_or_recovery(self):
+        with Path(self.env["FLUXER_LOCK_FILE"]).open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            # With automatic upgrades off, the daily job stays silent.
+            self.assertEqual(self.success("auto_upgrade_run"), "")
         self.enable()
         with Path(self.env["FLUXER_LOCK_FILE"]).open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            self.success("auto_upgrade_run")
+            output = self.success("auto_upgrade_run")
+        self.assertRegex(output, rf"^{DATED}Skipped\. Another Fluxer operation is in progress\.\n$")
         self.assert_no_upgrade()
         (self.backups / "pending").touch()
         self.success("auto_upgrade_run")
@@ -113,7 +125,8 @@ class UnraidAutomaticUpgradeTests(UnraidUpgradeFixture, unittest.TestCase):
     def test_failed_automatic_attempt_is_not_retried_and_manual_upgrade_still_works(self):
         self.enable()
         self.env["FAKE_PULL_FAIL"] = "1"
-        self.call("auto_upgrade_run")
+        result = self.call("auto_upgrade_run")
+        self.assertRegex(result.stdout, rf"\n{DATED}Failed\. Cannot download all images for the bundled release\.\n$")
         self.assertEqual(self.info()["state"], "failed")
         self.assertEqual(self.auto_info()["last_attempt"], TARGET)
         self.assertEqual(self.upgrade_commands().count("pull"), 1)

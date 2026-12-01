@@ -547,6 +547,26 @@ class UnraidPackageTests(unittest.TestCase):
             "                - url: http://edge:8080\n"
         ))
 
+    def test_a_new_domain_changes_the_traefik_service(self):
+        # Compose before 2.37.3 copies the route config only into a new container. The service hash
+        # covers the service, not the config, so the domain must also be part of the service.
+        ingress = (ROOT / "compose.ingress.yml").read_text()
+        service = ingress.split("\n  traefik:\n", 1)[1].split("\n  cloudflared:\n", 1)[0]
+        self.assertIn("    labels:\n      fluxer.route-host: ${FLUXER_DOMAIN:?Set FLUXER_DOMAIN in .env}\n", service)
+        compose = shutil.which("docker")
+        if compose is None or subprocess.run([compose, "compose", "version"], capture_output=True).returncode != 0:
+            self.skipTest("Docker Compose is not installed.")
+        hashes = []
+        for domain in ("chat.example.com", "chat2.example.com"):
+            env = {**os.environ, "FLUXER_DOMAIN": domain, "FLUXER_DATA_DIR": "/srv/fluxer/data", "FLUXER_ACME_EMAIL": "admin@example.com"}
+            result = subprocess.run(
+                [compose, "compose", "-p", "fluxer", "-f", str(ROOT / "compose.ingress.yml"), "config", "--hash", "traefik"],
+                env=env, capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            hashes.append(result.stdout)
+        self.assertNotEqual(hashes[0], hashes[1])
+
     def test_compose_images_are_pinned_by_digest(self):
         # A tag can move to another image. A digest names exactly one image index.
         files = sorted(ROOT.glob("*.yml")) + sorted((ROOT / "voice").glob("*.yml"))

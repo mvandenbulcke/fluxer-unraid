@@ -144,6 +144,8 @@ Markdown="false"
   var pollTimer = null;
   var startSeen = false;
   var settleUntil = 0;
+  var lastAction = {};
+  var hiddenAction = null;
 
   function text(value) { return typeof value === 'string' ? value : ''; }
   // Shows a result next to the control that started it. Page-wide errors use the top message.
@@ -239,10 +241,16 @@ Markdown="false"
     }
     element.className = info.state === 'failed' || info.state === 'interrupted' ? 'red-text' : '';
   }
+  function actionKey(info) {
+    return [info.action, info.state, info.request_id, info.started_at, info.finished_at].map(text).join('|');
+  }
   function renderAction(info) {
     var labels = { start: 'Start', stop: 'Stop', autostart: 'Automatic start' };
     var value = '';
-    if (labels[info.action] && info.state !== 'idle') {
+    lastAction = info;
+    // A refused Start hides the previous result until a new result arrives.
+    if (hiddenAction !== null && actionKey(info) !== hiddenAction) { hiddenAction = null; }
+    if (labels[info.action] && info.state !== 'idle' && hiddenAction === null) {
       var when = localTime(info.state === 'running' ? info.started_at : info.finished_at || info.started_at);
       value = labels[info.action] + (when ? ', ' + when : '') + ': ' + text(info.message);
       if (info.state === 'failed') { value += ' Details are in ' + logPath + '.'; }
@@ -423,6 +431,11 @@ Markdown="false"
       showMessage(text(data.message), false, target);
     } catch (error) {
       showMessage(error.message, true, target);
+      // The check refused this Start, so it did not run. The line below the buttons must not show an older result.
+      if (action === 'start' && lastAction.state !== 'running') {
+        hiddenAction = actionKey(lastAction);
+        renderAction(lastAction);
+      }
     } finally {
       submitting = false;
       schedulePoll();

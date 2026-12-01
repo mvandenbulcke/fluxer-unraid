@@ -38,7 +38,7 @@ docker logs --tail 80 fluxer-traefik-1
 docker logs --tail 80 fluxer-cloudflared-1
 ```
 
-`/var/log/fluxer-unraid.log` holds the dated results of Start, Stop, automatic start, the scheduled upgrade, backup cleanup, and the certificate check. It also holds the reason for each failed upgrade or restore. Upgrades and restores leave out Docker output there, because it can contain secrets. To see the Docker error for one service, run these commands in the project folder:
+`/var/log/fluxer-unraid.log` holds the dated results of each Start that runs, Stop, automatic start, the scheduled upgrade, backup cleanup, and the certificate check. It also holds the reason for each failed upgrade or restore. A Start that the check refuses does not run, so the log has no entry for it. The reason appears only next to the buttons. Upgrades and restores leave out Docker output there, because it can contain secrets. To see the Docker error for one service, run these commands in the project folder:
 
 ```bash
 cd /mnt/user/appdata/fluxer
@@ -60,18 +60,20 @@ If the controller reports a foreign Fluxer project, use that project's original 
 
 ## Project folder permissions
 
-The plugin refuses a project folder that other users can change. These messages stop **Start Fluxer**, automatic start, and the guided upgrade. The scheduled upgrade skips the project and writes the same message to the log:
+The plugin refuses a project folder that other users can change. These messages stop **Start Fluxer**, automatic start, and the guided upgrade. Settings does not offer **Upgrade Fluxer** while one applies. The scheduled upgrade skips the project and writes the same message to the log:
 
-- "Other users can read or change files in the Fluxer project folder. Fix the permissions in the Unraid terminal with this command, then retry: ..." Run the command from the message, then select **Start Fluxer** again. The message contains this command:
+- "Other users can read or change files in the Fluxer project folder. Fix the permissions in the Unraid terminal with this command, then retry: ..." Run the command from the message, then select **Start Fluxer** again. With the default data folder, the message contains this command:
 
   ```bash
-  cd /mnt/user/appdata/fluxer && find . -path './data/*' -prune -o -exec chown -h root:root {} + -exec chmod go-w {} + && chmod -R go-rwx .env secrets
+  cd /mnt/user/appdata/fluxer && find . -path './data/*' -prune -o ! -type l -exec chown root:root {} \; -exec chmod go-w {} \; && find .env secrets ! -type l -exec chmod go-rwx {} \; && find data/traefik-acme -maxdepth 1 ! -type l -exec chown root:root {} \; -exec chmod u=rwX,go= {} \;
   ```
 
+  The command skips symbolic links, so it changes nothing outside the project. The last part makes the Traefik certificate file private again.
 - "The Fluxer project folder contains a symbolic link: *path*. Replace the link with the file or folder it points to, then retry." Copy the target into the project in place of the link.
 - "The Fluxer project folder *path* must be a folder, not a symbolic link." Move the real folder to `/mnt/user/appdata/fluxer`.
+- "The Fluxer project folder was moved or replaced during this operation. Check which users and containers can change the appdata share, then retry." Something renamed or replaced the project folder while Start, setup, or the upgrade ran. Fluxer did not use the other folder. Find the user or container that changes folders in `/mnt/user/appdata`, and remove its write access. Then check that `/mnt/user/appdata/fluxer` is your project and retry.
 
-**Tools > New Permissions** on the `appdata` share causes the first message. Run the command after it. The rules are in [Keep the project folder private](installation.md#keep-the-project-folder-private).
+**Tools > New Permissions** on the `appdata` share causes the first message. Run the command after it. New Permissions also changes the container folders in `data/` and the files in `fluxer-upgrades`. After **Start Fluxer**, read the log of each service that does not become healthy, starting with `traefik`. For the backup folder, see [Upgrade, restore, or backup problems](#upgrade-restore-or-backup-problems). The rules are in [Keep the project folder private](installation.md#keep-the-project-folder-private).
 
 ## One stopped container is expected
 
@@ -123,15 +125,16 @@ Read the status on the upgrade or restore card first. It gives the reason for th
 - **Image downloads fail.** Check the internet connection and free space in the Docker storage location. Docker Hub can limit downloads. Retry later.
 - **A service fails its health check.** Run `cd /mnt/user/appdata/fluxer && docker compose ps -a` to find it. Then read its log with `docker compose logs --tail 80` and the service name. Remove secrets before you share the log.
 - **Space is low.** The status names the space that the copy needs. Free space on the `appdata` pool. See [Free backup space](installation.md#free-backup-space).
-- **The backup list is empty or shows a permission message.** The backup folder and each `backup-XXXXXX` folder must belong to root and use mode 700. Other users must not be able to change the `project` folder inside. Run these commands in the Unraid terminal:
+- **The backup list is empty or shows a permission message.** The backup folder and each `backup-XXXXXX` folder must belong to root and use mode 700. Other users must not be able to change the `project` folder inside. The settings files in the backup folder must belong to root and use mode 600. Otherwise Settings shows a retention period of 0 days and automatic upgrades off. Run this command in the Unraid terminal:
 
   ```bash
-  chown root:root /mnt/user/appdata/fluxer-upgrades /mnt/user/appdata/fluxer-upgrades/backup-* /mnt/user/appdata/fluxer-upgrades/backup-*/project
-  chmod 700 /mnt/user/appdata/fluxer-upgrades /mnt/user/appdata/fluxer-upgrades/backup-*
-  chmod go-w /mnt/user/appdata/fluxer-upgrades/backup-*/project
+  cd /mnt/user/appdata/fluxer-upgrades &&
+    find . -maxdepth 1 ! -type l -exec chown root:root {} \; -exec chmod go-rwx {} \; &&
+    find . -mindepth 2 -maxdepth 2 -name '.fluxer-*.json' ! -type l -exec chown root:root {} \; -exec chmod go-rwx {} \; &&
+    find . -mindepth 2 -maxdepth 2 -path './backup-*/project' ! -type l -exec chown root:root {} \; -exec chmod go-w {} \;
   ```
 
-  Do not run **Tools > New Permissions** on the `appdata` share. It changes these permissions too.
+  The command skips symbolic links. Then check **Backup retention** and **Automatic upgrades** in **Settings > Fluxer**, and save them again if needed. Do not run **Tools > New Permissions** on the `appdata` share. It changes these permissions too.
 - **Settings asks for recovery.** Use **Restore backup**, or follow the [recovery guide](manual-deployment.md#recover-from-an-upgrade).
 
 The upgrade and restore save their status in `/mnt/user/appdata/fluxer-upgrades/status.json` and `restore-status.json`. The recovery marker is `/mnt/user/appdata/fluxer-upgrades/pending`. Remove it only as the recovery guide describes.
@@ -203,7 +206,7 @@ These tables list the messages that the plugin shows in Settings or writes to `/
 | Docker Engine 25 or newer is required. | Update Unraid to a release with Docker Engine 25 or newer. |
 | Another Fluxer Compose project exists. Keep its data and settings. Use its original project folder. | Containers of another Fluxer project run from another folder. Manage that project from its own folder, or remove it. |
 | Cannot check the project folder. Also: Cannot check the existing Docker projects. | Check that Docker runs and that `/mnt/user/appdata/fluxer` exists. |
-| Other users can read or change files in the Fluxer project folder. Also: The Fluxer project folder contains a symbolic link, or must be a folder, not a symbolic link. | See [Project folder permissions](#project-folder-permissions). |
+| Other users can read or change files in the Fluxer project folder. Also: The Fluxer project folder contains a symbolic link, or must be a folder, not a symbolic link., The Fluxer project folder was moved or replaced during this operation. | See [Project folder permissions](#project-folder-permissions). |
 | The ingress file has local changes. Back up compose.ingress.yml, replace it with the bundled copy at *path*, then start Fluxer. | See [Start reports local ingress changes](#start-reports-local-ingress-changes). |
 | The ingress file is missing or uses a symbolic link. Restore compose.ingress.yml before you start Fluxer. | Copy the bundled file, as in [Start reports local ingress changes](#start-reports-local-ingress-changes). |
 | Cannot check the ingress file. Also: Cannot create the temporary ingress file., Cannot update the managed ingress file. | Check free space and permissions in the project folder, then start again. |
@@ -220,6 +223,8 @@ These tables list the messages that the plugin shows in Settings or writes to `/
 | Recovery is pending. Stopped the Fluxer containers that Docker restarted. | Automatic start stopped the containers after a reboot. Follow the [recovery guide](manual-deployment.md#recover-from-an-upgrade). |
 | Recovery is no longer pending. Select Start Fluxer to start it. | Select **Start Fluxer**. |
 | Reload this Unraid page, then try again. Also: This endpoint requires the Unraid web interface., This endpoint accepts POST requests only., The request is too large., The request contains an invalid field., The requested action is not available. | Reload **Settings > Fluxer** and use its buttons. |
+| The request failed. Refresh the status before you try again. | Select **Refresh status**, then retry. If it repeats, reload the page and read `/var/log/fluxer-unraid.log`. |
+| Fluxer is not ready to start. | The check stopped without a reason. Select **Refresh status**, then read `/var/log/fluxer-unraid.log` and retry. |
 
 ### Upgrade
 
@@ -229,7 +234,7 @@ These tables list the messages that the plugin shows in Settings or writes to `/
 | The automatic upgrade requires the standard project folder and .env file. Also: This project uses a custom Compose file list., The automatic upgrade requires storage in the project data folder., The existing containers use a custom Compose file list., The existing containers use different Compose files., The effective Compose configuration uses unsupported storage settings., An existing Docker volume uses another data folder., The bundled upgrade changes the Compose layout. | The project differs from the default layout. Use the [manual upgrade guide](manual-deployment.md#storage-and-updates). |
 | The project file *name* differs from the supported source release. Use the manual upgrade guide. | A managed file has local changes. Use the [manual upgrade guide](manual-deployment.md#storage-and-updates). |
 | The bundled release adds settings that this project does not have: *names*. Use the manual upgrade guide. | Follow the [manual upgrade guide](manual-deployment.md#storage-and-updates). Step 4 adds the new settings. |
-| Select Start Fluxer to update the managed ingress file, then retry the upgrade. | Select **Start Fluxer**, wait for it to finish, then select **Upgrade Fluxer**. |
+| Select Start Fluxer to update the managed ingress file before you upgrade. | Select **Start Fluxer**, wait for it to finish, then select **Upgrade Fluxer**. |
 | Select Start Fluxer to apply the saved Cloudflare tokens before you upgrade. | Select **Start Fluxer**, then retry the upgrade. |
 | The project contains a symbolic link. Back up the linked data and use the manual upgrade guide. | Replace the link with the real file or folder, or use the [manual upgrade guide](manual-deployment.md#storage-and-updates). |
 | The bundled release changed. Refresh the upgrade details. Also: The bundled release changed. Refresh the status before you try again., A staged release file does not match the upgrade manifest. | The plugin was updated. Select **Refresh status**, then retry. |
@@ -251,6 +256,8 @@ These tables list the messages that the plugin shows in Settings or writes to `/
 | The upgrade folder must belong to the administrator and use mode 700. Also: The upgrade status path must be a regular file. | Run `chown root:root /mnt/user/appdata/fluxer-upgrades` and `chmod 700 /mnt/user/appdata/fluxer-upgrades`. Remove anything else at the path of `status.json`. |
 | The backup will be kept because the retention record could not be saved. | Cleanup never removes this backup. Delete it yourself when you no longer need it. |
 | The upgrade requires jq. Also: Select a valid bundled Fluxer release., The upgrade request ID is invalid. | Reload the page and retry. Unraid 7 includes `jq`. |
+| The upgrade stopped because an operation failed. | A shutdown, an array stop, or a stopped process ended the upgrade, or a step failed without its own message. Read `/var/log/fluxer-unraid.log`. If the status adds "Select Start Fluxer to resume the original release.", the project is unchanged. If it adds "Restore the matching backup before starting Fluxer.", use **Restore backup**. |
+| The upgrade status is not available. | Select **Refresh status**. Check that the array runs and that `/mnt/user/appdata/fluxer-upgrades` is reachable, then read `/var/log/fluxer-unraid.log`. |
 
 ### Restore
 
@@ -277,10 +284,12 @@ These tables list the messages that the plugin shows in Settings or writes to `/
 | The restore was interrupted. Review the preserved project and retry with a complete backup. Also: The project still needs recovery. Retry the restore with a complete backup. | Retry the restore with a complete backup, or use the [manual restore steps](manual-deployment.md#restore-a-backup-by-hand). |
 | The live project path must be a directory. Also: The recovery marker must be a regular file., The restore status path must be a regular file. | Remove the file or link at that path, then retry. |
 | Restore requires jq. Also: Restore needs a backup ID., The restore request ID is invalid. | Reload the page and retry. |
+| The restore stopped because an operation failed. | A shutdown, an array stop, or a stopped process ended the restore, or a step failed without its own message. Read `/var/log/fluxer-unraid.log`. If the status adds "Select Start Fluxer to resume the original project.", the project is unchanged. Otherwise retry the restore. |
+| The controller cannot read the restore status. | Select **Refresh status**. Check that the array runs and that `/mnt/user/appdata/fluxer-upgrades` is reachable, then read `/var/log/fluxer-unraid.log`. |
 
 ### Scheduled jobs and backup retention
 
-The scheduled upgrade writes `Scheduled upgrade: Skipped` with the release and one of these reasons. A skipped run does not use up the attempt for that release.
+The scheduled upgrade writes `Scheduled upgrade: Skipped` with the release and one of these reasons. A skipped run does not use up the attempt for that release. An attempt writes `Scheduled upgrade: Starting the upgrade to` the release, then `Scheduled upgrade: Completed the upgrade to` the release or `Scheduled upgrade: Failed.` with one of the upgrade messages on this page.
 
 | Reason after "Skipped *release*." | What to do |
 | --- | --- |
@@ -295,6 +304,7 @@ The scheduled upgrade writes `Scheduled upgrade: Skipped` with the release and o
 | Message | What to do |
 | --- | --- |
 | Cannot record the scheduled upgrade attempt. | Unraid also sends an alert. Check the `fluxer-upgrades` permissions and free space. |
+| Scheduled upgrade: Skipped. Another Fluxer operation is in progress. | No action needed. The check runs again the next day. |
 | Backup retention: Skipped. An upgrade or restore needs recovery. | Finish the recovery. Cleanup runs again the next day. |
 | Backup retention: Skipped. The backup folder must belong to root and use mode 700. | Fix the permissions as in [Upgrade, restore, or backup problems](#upgrade-restore-or-backup-problems). |
 | Backup retention: Skipped. Another Fluxer operation is in progress. | No action needed. Cleanup runs again the next day. |
