@@ -279,6 +279,19 @@ class UnraidPackageTests(unittest.TestCase):
                 with self.subTest(script=script.name, line=number):
                     self.assertIsNone(bare_return.search(code), line)
 
+    def test_public_files_use_the_documented_example_address(self):
+        # The guides, the Settings page and setup use one neutral example LAN address.
+        paths = [
+            *ROOT.glob("*.md"), *(ROOT / "docs").glob("*.md"), *(ROOT / ".github").rglob("*.yml"),
+            ROOT / "setup.sh", ROOT / "set-tokens.sh", ROOT / "start.sh",
+            ROOT / "templates/fluxer.xml", ROOT / "ca_profile.xml",
+            *(path for path in (ROOT / "unraid-plugin").rglob("*") if path.is_file()),
+        ]
+        address = re.compile(r"\b192\.168\.\d{1,3}\.\d{1,3}\b")
+        for path in paths:
+            with self.subTest(path=str(path.relative_to(ROOT))):
+                self.assertLessEqual(set(address.findall(path.read_text(errors="replace"))), {"192.168.1.10"})
+
     def test_maintenance_jobs_append_to_the_private_log(self):
         jobs = [line for line in (ROOT / "unraid-plugin/backup-retention.cron").read_text().splitlines()
                 if line and not line.startswith("#")]

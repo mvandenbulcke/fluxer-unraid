@@ -243,9 +243,12 @@ upgrade_info() {
 }
 
 check_backup_source() {
-  local symlink
+  local symlink error
   symlink=$(find "$project_dir" -type l -print -quit 2>/dev/null) || upgrade_fail 'Cannot check the project backup paths.'
   [[ -z "$symlink" ]] || upgrade_fail 'The project contains a symbolic link. Back up the linked data and use the manual upgrade guide.'
+  # The upgrade runs the project files as root, and the backup keeps their owners.
+  error=$(project_privacy_error)
+  [[ -z "$error" ]] || upgrade_fail "$error"
 }
 
 sync_upgrade_storage() {

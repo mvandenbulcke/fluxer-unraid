@@ -80,6 +80,33 @@ check_project_ownership() {
     [[ -z "$owner" || "$owner" == "$expected" || "$owner" == "$project_dir" ]] || fail 'Another Fluxer Compose project exists. Keep its data and settings. Use its original project folder.'
   done <<< "$owners"
 }
+# Prints why other users could change the project. The controller runs its files as root.
+# Containers own the folders inside data/. Everything else must belong to this user.
+project_privacy_error() {
+  local found folder
+  if [[ -L "$project_dir" || ! -d "$project_dir" ]]; then
+    printf 'The Fluxer project folder %s must be a folder, not a symbolic link.' "$project_dir"
+    return 0
+  fi
+  found=$(cd -- "$project_dir" && find . -path './data/*' -prune -o -type l -print -quit 2>/dev/null) || found=''
+  if [[ -n "$found" ]]; then
+    printf 'The Fluxer project folder contains a symbolic link: %s. Replace the link with the file or folder it points to, then retry.' "$project_dir/${found#./}"
+    return 0
+  fi
+  if found=$(cd -- "$project_dir" && find . -path './data/*' -prune -o \( ! -user "$(id -u)" -o -perm -0020 -o -perm -0002 -o \
+    \( \( -path ./.env -o -path ./secrets -o -path './secrets/*' \) \( -perm -0040 -o -perm -0010 -o -perm -0004 -o -perm -0001 \) \) \) \
+    -print -quit 2>/dev/null) && [[ -z "$found" ]]; then
+    return 0
+  fi
+  printf -v folder '%q' "$project_dir"
+  printf 'Other users can read or change files in the Fluxer project folder. Fix the permissions in the Unraid terminal with this command, then retry: cd %s && find . -path '\''./data/*'\'' -prune -o -exec chown -h %s {} + -exec chmod go-w {} + && chmod -R go-rwx .env secrets' \
+    "$folder" "$(id -un):$(id -gn)"
+}
+check_project_privacy() {
+  local error
+  error=$(project_privacy_error)
+  [[ -z "$error" ]] || fail "$error"
+}
 check_managed_ingress() {
   local bundled current digest
   bundled="$plugin_dir/bundle/compose.ingress.yml"
@@ -146,6 +173,7 @@ case "$action" in
     [[ -f "$project_dir/.env" ]] || fail 'Configure Fluxer before you start it.'
     check_runtime
     check_project_ownership
+    check_project_privacy
     check_managed_ingress
     for token in cloudflare-dns-token cloudflare-tunnel-token; do
       [[ -s "$project_dir/secrets/$token" ]] || fail 'Save both Cloudflare tokens before you start Fluxer.'
@@ -196,7 +224,15 @@ case "$action" in
     if [[ "$project_dir" == /mnt/user/appdata/fluxer ]]; then
       mountpoint -q /mnt/user || fail 'Start the array and user shares before you configure Fluxer.'
     fi
-    mkdir -p -m 700 -- "$project_dir"
+    if [[ ! -e "$project_dir" && ! -L "$project_dir" ]]; then
+      mkdir -p -m 700 -- "$project_dir"
+    elif [[ -d "$project_dir" && ! -L "$project_dir" && -z $(ls -A -- "$project_dir") ]]; then
+      # A share or file manager can create the empty folder with open permissions.
+      if ! chown -h -- "$(id -u):$(id -g)" "$project_dir" || ! chmod 700 -- "$project_dir"; then
+        fail 'Cannot make the empty project folder private.'
+      fi
+    fi
+    check_project_privacy
     cp -R "$plugin_dir/bundle/." "$project_dir/"
     cd "$project_dir"
     bash setup.sh "$1" "$2" "$3"
@@ -208,6 +244,7 @@ case "$action" in
     [[ -f "$project_dir/.env" ]] || fail 'Configure Fluxer before you start it.'
     check_runtime
     check_project_ownership
+    check_project_privacy
     update_managed_ingress
     cd "$project_dir"
     bash start.sh

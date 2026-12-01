@@ -97,6 +97,7 @@ auto_upgrade_run() {
   error=$(upgrade_layout_error)
   if [[ -z "$error" ]]; then error=$(upgrade_file_error); fi
   if [[ -z "$error" ]]; then error=$(upgrade_env_error); fi
+  if [[ -z "$error" ]]; then error=$(project_privacy_error); fi
   if [[ -z "$error" ]] && ! output=$( (check_runtime && check_project_ownership && check_container_compose_files) 2>&1 >/dev/null ); then
     error=${output##*$'\n'}
     [[ -n "$error" ]] || error='The Docker and project checks failed.'

@@ -74,7 +74,8 @@ elif 'pull' in args:
         print('pull diagnostic includes private-test-tunnel-token', file=sys.stderr)
         sys.exit(1)
 elif 'stop' in args:
-    pass
+    if os.environ.get('FAKE_STOP_CHMOD'):
+        os.chmod(os.environ['FAKE_STOP_CHMOD'], 0o666)
 elif 'up' in args:
     if os.environ.get('FAKE_HEALTH_FAIL') == '1' and '--wait' in args:
         print('service failed its health check', file=sys.stderr)
@@ -88,6 +89,8 @@ else:
 
 class UnraidUpgradeFixture:
     def setUp(self):
+        # Like a root shell on Unraid. The controller refuses project files that other users can change.
+        self.addCleanup(os.umask, os.umask(0o022))
         workspace = tempfile.TemporaryDirectory(prefix="fluxer-upgrade-test-")
         self.addCleanup(workspace.cleanup)
         self.base = Path(workspace.name).resolve()
@@ -619,6 +622,34 @@ class UnraidUpgradeTests(UnraidUpgradeFixture, unittest.TestCase):
         env = self.project / ".env"
         env.write_bytes(env.read_bytes() + b"FLUXER_NEW_SECRET='private-test-database-key'\n")
         self.assertTrue(self.info()["available"])
+
+    def test_upgrade_refuses_unsafe_project_permissions_before_stopping(self):
+        caddyfile = self.project / "Caddyfile"
+        caddyfile.chmod(0o666)
+        result = self.call("upgrade", TARGET)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Other users can read or change files in the Fluxer project folder.", result.stderr)
+        self.assertEqual(self.upgrade_commands(), [])
+        self.assertFalse((self.backups / "pending").exists())
+        self.assertEqual(list(self.backups.glob("*backup-*")), [])
+        status = self.info()
+        self.assertEqual(status["state"], "failed")
+        self.assertIn("chmod -R go-rwx .env secrets", status["message"])
+        self.assert_files(self.project, {**self.original, **self.preserved})
+
+        caddyfile.chmod(0o600)
+        self.env["FAKE_STOP_CHMOD"] = str(self.project / "secrets/cloudflare-dns-token")
+        result = self.call("upgrade", TARGET)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Other users can read or change files in the Fluxer project folder.", result.stderr)
+        self.assertIn("stop", self.upgrade_commands())
+        self.assertNotIn("up", self.upgrade_commands())
+        self.assertFalse((self.backups / "pending").exists())
+        self.assertEqual(list(self.backups.glob("*backup-*")), [], "No backup copies a project that other users can read")
+        status = self.info()
+        self.assertNotEqual(status["phase"], "recovery")
+        self.assertIn("Select Start Fluxer", status["message"])
+        self.assert_files(self.project, {**self.original, **self.preserved})
 
     def test_upgrade_accepts_symlinked_appdata_parent(self):
         self.relocate_appdata(self.base / "pool" / "appdata", self.base / "user" / "appdata")

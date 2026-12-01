@@ -26,6 +26,13 @@ Fluxer publishes its [host requirements](https://fluxer.com/selfhost) and [Compo
 
 1. Copy this folder to `/mnt/user/appdata/fluxer`. Use a cache pool for appdata if available.
 
+   Docker runs these files as root, so only root may change them. If you copied the folder over the network, fix its owner and permissions in the Unraid terminal:
+
+   ```bash
+   chown -R root:root /mnt/user/appdata/fluxer
+   chmod -R go-w /mnt/user/appdata/fluxer
+   ```
+
 2. Run setup with your domain, certificate email, and NAS LAN address:
 
    ```bash
@@ -98,7 +105,7 @@ FLUXER_LIVEKIT_NODE_IP=<WANIPv4>
 FLUXER_LIVEKIT_USE_EXTERNAL_IP=false
 ```
 
-Replace `<WANIPv4>` with the gateway's public IPv4 address. Apply the change with `docker compose up -d --no-deps livekit`. Update this address when the gateway's WAN address changes. Test the return route for call media from a separate internet connection. A destination-port exception for 7882 does not cover replies to clients on random ports. Keep other NAS applications on their existing VPN route.
+Replace `<WANIPv4>` with the gateway's public IPv4 address. Apply the change with `cd /mnt/user/appdata/fluxer && docker compose up -d --no-deps livekit`. Update this address when the gateway's WAN address changes. Test the return route for call media from a separate internet connection. A destination-port exception for 7882 does not cover replies to clients on random ports. Keep other NAS applications on their existing VPN route.
 
 Some VPNs block direct queries to authoritative DNS servers. The ingress file uses these Traefik options:
 

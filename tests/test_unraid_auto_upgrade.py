@@ -189,6 +189,18 @@ class UnraidAutomaticUpgradeTests(UnraidUpgradeFixture, unittest.TestCase):
         self.assertIn("FLUXER_NEW_SECRET", output)
         self.assert_no_upgrade()
 
+    def test_project_open_to_other_users_is_skipped_without_using_the_attempt(self):
+        self.enable()
+        env = self.project / ".env"
+        env.chmod(0o644)
+        output = self.success("auto_upgrade_run")
+        self.assertIn(f"Skipped {TARGET}. Other users can read or change files in the Fluxer project folder.", output)
+        self.assert_no_upgrade()
+
+        env.chmod(0o600)
+        self.success("auto_upgrade_run")
+        self.assertEqual(self.info()["installed"], TARGET)
+
     def test_stale_recovery_status_without_marker_does_not_block_the_schedule(self):
         self.enable()
         self.backups.mkdir(mode=0o700, exist_ok=True)
