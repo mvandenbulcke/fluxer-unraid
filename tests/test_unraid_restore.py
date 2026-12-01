@@ -6,9 +6,12 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import sys
 import unittest
 
-from test_unraid_upgrade import MANAGED_FILES, SOURCE, TARGET, UnraidUpgradeFixture
+# Lets this module run alone by path, as in python3 -m unittest tests/test_unraid_restore.py.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fixtures import MANAGED_FILES, SOURCE, TARGET, UnraidUpgradeFixture  # noqa: E402
 
 
 OLDER = "backup-Abc123"
@@ -58,14 +61,14 @@ if running_check or (stop and args[0] == 'stop') or (
         sys.exit(0)
     if stop and os.environ.get('FAKE_KILL_AT_STOP') == '1':
         os.closerange(3, 256)
-        os.kill(os.getppid(), signal.SIGKILL)
+        os.kill(int(os.environ['FAKE_KILL_PID']), signal.SIGKILL)
         sys.exit(1)
     if stop_fails:
         sys.exit(1)
     if stop:
         sys.exit(0)
     if start:
-        os.kill(os.getppid(), signal.SIGKILL)
+        os.kill(int(os.environ['FAKE_KILL_PID']), signal.SIGKILL)
         sys.exit(1)
     print('configuration diagnostic includes private-test-database-key', file=sys.stderr)
     sys.exit(1)
@@ -97,7 +100,7 @@ if fault:
             sys.exit(1)
         os.rename(source, destination)
         if fault == 'interrupted_after_displace' and source == live:
-            os.kill(os.getppid(), signal.SIGKILL)
+            os.kill(int(os.environ['FAKE_KILL_PID']), signal.SIGKILL)
             sys.exit(1)
         sys.exit(0)
 os.execv(real_mv, [real_mv, *args])
@@ -707,6 +710,55 @@ class UnraidRestoreTests(UnraidUpgradeFixture, unittest.TestCase):
         self.assertEqual(projects[kept / "project"]["origin"], "unknown")
         self.assertEqual(len(projects), 2)
         self.assertTrue(old_backup.is_dir())
+
+    def assert_backup_hidden_and_refused(self):
+        self.assertEqual(self.restore_info()["backups"], [])
+        result = self.restore()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("The selected backup is missing or does not have safe permissions.", result.stderr)
+
+    def test_backups_that_other_users_can_change_are_hidden_and_refused(self):
+        old_backup = self.active_and_old_backup()
+        current_files = self.files_under(self.project)
+        for path, mode in ((old_backup, 0o770), (old_backup, 0o702), (old_backup.parent, 0o750)):
+            with self.subTest(path=path.name, mode=oct(mode)):
+                original = stat.S_IMODE(path.stat().st_mode)
+                path.chmod(mode)
+                try:
+                    self.assert_backup_hidden_and_refused()
+                finally:
+                    path.chmod(original)
+        self.assertEqual(self.upgrade_commands(), [])
+        self.assertEqual(self.files_under(self.project), current_files)
+        self.assertEqual([entry["id"] for entry in self.restore_info()["backups"]], [OLDER])
+
+    def test_backup_is_hidden_while_an_older_upgrade_may_still_copy_it(self):
+        # Older plugin versions copied straight into backup-*/project and named the backup only at the end.
+        self.active_and_old_backup()
+        status = self.backups / "status.json"
+        status.write_text(json.dumps({"state": "running", "phase": "backing_up", "message": "", "backup": None}))
+        os.utime(status, (OLD_TIME, OLD_TIME))
+        self.assert_backup_hidden_and_refused()
+        self.assertEqual(self.upgrade_commands(), [])
+
+        # A backup folder from before the interrupted copy is complete.
+        os.utime(status, (OLD_TIME + 60, OLD_TIME + 60))
+        self.assertEqual([entry["id"] for entry in self.restore_info()["backups"]], [OLDER])
+
+    def test_restore_stops_before_startup_when_the_live_configuration_differs(self):
+        self.active_and_old_backup()
+        current_files = self.files_under(self.project)
+        self.env["FAKE_LIVE_CONFIG_DRIFT"] = "1"
+        result = self.restore()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("The live Compose configuration differs from the checked backup configuration.", result.stderr)
+        self.assertIn("stop", self.upgrade_commands())
+        self.assertNotIn("up", self.upgrade_commands())
+        self.assertEqual(self.marker()["operation"], "restore")
+        state = self.restore_info()
+        self.assertEqual((state["state"], state["phase"]), ("failed", "recovery"))
+        self.assertEqual(self.files_under(Path(state["preserved"])), current_files)
+        self.assertNotEqual(self.call("start").returncode, 0)
 
 
 if __name__ == "__main__":

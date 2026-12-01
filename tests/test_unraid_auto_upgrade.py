@@ -2,9 +2,12 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import sys
 import unittest
 
-from test_unraid_upgrade import SOURCE, TARGET, UnraidUpgradeFixture
+# Lets this module run alone by path, as in python3 -m unittest tests/test_unraid_auto_upgrade.py.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fixtures import SOURCE, TARGET, UnraidUpgradeFixture  # noqa: E402
 
 
 AUTO_DOCKER = '''#!/usr/bin/env python3
@@ -17,9 +20,13 @@ args = sys.argv[1:]
 if args == ['compose', 'config', '--services'] or (
     args[:2] == ['compose', 'ps'] and '--services' in args and 'running' in args
 ):
-    with Path(os.environ['FAKE_DOCKER_LOG']).open('a') as log:
+    log_path = Path(os.environ['FAKE_DOCKER_LOG'])
+    pulled = log_path.exists() and any('"pull"' in line for line in log_path.read_text().splitlines())
+    with log_path.open('a') as log:
         log.write(json.dumps(args) + '\\n')
     variable = 'FAKE_EXPECTED_SERVICES' if args[1] == 'config' else 'FAKE_RUNNING_SERVICES'
+    if variable == 'FAKE_RUNNING_SERVICES' and pulled and 'FAKE_RUNNING_AFTER_PULL' in os.environ:
+        variable = 'FAKE_RUNNING_AFTER_PULL'
     print(os.environ[variable])
     sys.exit(0)
 mock = Path(__file__).with_name('docker-base')
@@ -221,6 +228,23 @@ class UnraidAutomaticUpgradeTests(UnraidUpgradeFixture, unittest.TestCase):
         self.success("auto_upgrade_run")
         self.assertEqual(self.upgrade_commands().count("up"), runs)
         self.assertEqual(self.info()["installed"], SOURCE)
+        self.success("upgrade", TARGET)
+        self.assertEqual(self.info()["installed"], TARGET)
+
+    def test_scheduled_upgrade_stops_when_fluxer_stops_during_the_download(self):
+        # Only the scheduled upgrade checks the services again. A manual upgrade can start a stopped project.
+        self.enable()
+        self.env["FAKE_RUNNING_AFTER_PULL"] = ""
+        result = self.call("auto_upgrade_run")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("The project stopped while the scheduled upgrade downloaded images.", result.stderr)
+        self.assertIn("pull", self.upgrade_commands())
+        self.assertNotIn("stop", self.upgrade_commands())
+        self.assertNotIn("up", self.upgrade_commands())
+        self.assertEqual(self.auto_info()["last_attempt"], TARGET)
+        self.assertFalse((self.backups / "pending").exists())
+        self.assert_files(self.project, {**self.original, **self.preserved})
+
         self.success("upgrade", TARGET)
         self.assertEqual(self.info()["installed"], TARGET)
 

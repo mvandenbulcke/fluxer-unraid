@@ -1,5 +1,8 @@
 #!/bin/bash
-# fluxerctl sources this library after it sets the shared settings.
+# fluxerctl sources this library after upgrade.sh, which sets upgrade_dir and the upgrade helpers.
+# From fluxerctl: project_dir, lock_file, fail (which also sets upgrade_failure), env_value,
+# check_runtime, check_project_ownership and project_real_path.
+# Unraid runs only the Linux branch of each $OSTYPE check. The other branches are untested.
 # shellcheck disable=SC2154
 
 restore_status_file="$upgrade_dir/restore-status.json"
@@ -160,6 +163,7 @@ restore_info() {
   state=$(jq -r '.state // ""' <<< "$previous")
   if [[ -e "$lock_file" ]] && ! flock -n "$lock_file" true; then locked=true; fi
   if [[ "$locked" == false && "$state" == running ]]; then
+    # The restore can finish between the status read and the lock check. Read the final status.
     previous=$(upgrade_previous_status "$restore_status_file")
     state=$(jq -r '.state // ""' <<< "$previous")
     if [[ -e "$lock_file" ]] && ! flock -n "$lock_file" true; then locked=true; fi

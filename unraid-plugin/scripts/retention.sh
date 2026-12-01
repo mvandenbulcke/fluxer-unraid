@@ -1,5 +1,7 @@
 #!/bin/bash
-# fluxerctl sources this library after it sets the shared settings.
+# fluxerctl sources this library after upgrade.sh and restore.sh. It uses upgrade_dir from upgrade.sh.
+# From fluxerctl: project_dir, fail, notify_failure, env_value and project_real_path.
+# Unraid runs only the Linux branch of each $OSTYPE check. The other branches are untested.
 # shellcheck disable=SC2154
 
 retention_days_file="$upgrade_dir/retention-days"
@@ -47,9 +49,10 @@ retention_set() {
   retention_info
 }
 
+# Succeeds when nothing is mounted at or below the path. Without /proc it cannot tell, so it fails.
 retention_unmounted() {
   local path mount
-  [[ "$OSTYPE" == linux* ]] || return 0
+  [[ "$OSTYPE" == linux* ]] || return 1
   path=$(realpath -- "$1") || return 1
   [[ -r /proc/self/mountinfo ]] || return 1
   while IFS=' ' read -r _ _ _ _ mount _; do

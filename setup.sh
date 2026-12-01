@@ -78,7 +78,10 @@ EOF
 if [[ ! -d "$data_dir" ]]; then
   mkdir -p -m 700 -- "$data_dir"
 fi
-mkdir -p -m 755 certs ca caddy.d/sites
+# Containers read these folders through read-only mounts, possibly as a user other than root.
+# The plugin copies them under umask 077, and mkdir -m skips existing folders, so set the mode here.
+mkdir -p certs ca caddy.d/sites
+chmod 755 certs ca caddy.d caddy.d/sites
 for volume in edge-data edge-config postgres-data valkey-data nats-data meilisearch-data seaweedfs-data media-proxy-tmp; do
   mkdir -p -m 755 -- "$data_dir/$volume"
 done

@@ -7,13 +7,18 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
 
+# Lets this module run alone by path, as in python3 -m unittest tests/test_unraid_controller.py.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fixtures import ROOT, install_missing_tools  # noqa: E402
 
-ROOT = Path(__file__).resolve().parents[1]
+
 CONTROLLER = ROOT / "unraid-plugin/scripts/fluxerctl"
 LEGACY_INGRESS = gzip.decompress(base64.b64decode(
     b"H4sIAAAAAAAC/7VWbW/jNgz+3l9hBPt4VpKmd8UMBEPWJkDQNB3aFBswDIZiMYkWWRIkOS833H8fZTu207SXorsh"
@@ -50,6 +55,9 @@ class UnraidControllerTests(unittest.TestCase):
         bundle.mkdir(parents=True)
         for name in ("setup.sh", "start.sh", ".env.example", "compose.ingress.yml"):
             shutil.copy2(ROOT / name, bundle / name)
+        # The package ships these empty folders with mode 755.
+        for name in ("ca", "certs", "caddy.d", "caddy.d/sites"):
+            (bundle / name).mkdir(mode=0o755)
         shutil.copy2(ROOT / "unraid-plugin/managed-ingress.txt", self.plugin / "managed-ingress.txt")
         fakebin = self.base / "bin"
         fakebin.mkdir()
@@ -73,28 +81,7 @@ esac
         ip = fakebin / "ip"
         ip.write_text("#!/bin/bash\nprintf '2: br0 inet %s/24 brd 192.168.1.255 scope global br0\\n' \"${FAKE_NAS_IP:-192.168.1.10}\"\n")
         ip.chmod(0o755)
-        if shutil.which("sha256sum") is None:
-            sha256sum = fakebin / "sha256sum"
-            sha256sum.write_text("""#!/usr/bin/env python3
-import hashlib, pathlib, sys
-path = pathlib.Path(sys.argv[-1])
-print(hashlib.sha256(path.read_bytes()).hexdigest() + "  " + str(path))
-""")
-            sha256sum.chmod(0o755)
-        if shutil.which("flock") is None:
-            flock = fakebin / "flock"
-            flock.write_text("""#!/usr/bin/env python3
-import fcntl, os, subprocess, sys
-args = sys.argv[1:]
-if args and args[0] == '-n': args.pop(0)
-if args and args[0] == '-w': del args[:2]
-target = args.pop(0)
-fd = int(target) if target.isdigit() else os.open(target, os.O_CREAT | os.O_RDWR, 0o600)
-try: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-except BlockingIOError: sys.exit(1)
-if args: sys.exit(subprocess.run(args).returncode)
-""")
-            flock.chmod(0o755)
+        install_missing_tools(fakebin)
         self.env = os.environ.copy()
         self.env.update(
             PATH=str(fakebin) + os.pathsep + self.env["PATH"],
@@ -652,6 +639,68 @@ if args: sys.exit(subprocess.run(args).returncode)
         bundled.symlink_to(self.project / "compose.ingress.yml")
         self.assertNotEqual(self.call("start").returncode, 0)
         self.assertNotIn("compose up", self.docker_log())
+
+    def test_autostart_keeps_fluxer_stopped_after_a_user_stop(self):
+        self.prepare()
+        self.tokens()
+        self.assertEqual(self.call("start").returncode, 0)
+        self.assertEqual(self.call("stop").returncode, 0)
+        (self.base / "docker.log").unlink()
+        result = self.call("autostart")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertNotIn("compose up", self.docker_log())
+        self.assertFalse((self.project / ".unraid-autostart").exists())
+        self.assertEqual(self.action_result()["action"], "stop", "Autostart does not replace the Stop result")
+
+        self.assertEqual(self.call("start").returncode, 0)
+        result = self.call("autostart")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.docker_log().count("compose up -d\n"), 2)
+
+    def test_setup_compose_file_list_matches_the_guided_upgrade(self):
+        # Upgrade, restore and retention accept only the list in upgrade.sh. setup.sh must write the same list.
+        self.prepare()
+        script = r'''
+set -euo pipefail
+project_dir=$1 plugin_dir=$2
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+source <(sed -n '/^env_value() {/,/^}/p' "$3/fluxerctl")
+declare -F env_value >/dev/null
+source "$3/upgrade.sh"
+(IFS=:; printf '%s\n' "${upgrade_compose_files[*]}")
+upgrade_layout_error
+'''
+        result = subprocess.run(
+            ["bash", "-c", script, "bash", str(self.project), str(self.plugin), str(CONTROLLER.parent)],
+            capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        saved = re.search(r"^COMPOSE_FILE=(.*)$", (self.project / ".env").read_text(), re.MULTILINE).group(1)
+        self.assertEqual(result.stdout, saved + "\n", "upgrade_layout_error prints nothing for a new project")
+
+    def test_setup_makes_the_container_folders_readable(self):
+        # Containers read these folders through read-only mounts, possibly as a user other than root.
+        folders = ("certs", "ca", "caddy.d", "caddy.d/sites")
+        self.prepare()
+        manual = self.base / "manual"
+        manual.mkdir()
+        for name in ("setup.sh", ".env.example"):
+            shutil.copy2(ROOT / name, manual / name)
+        result = subprocess.run(
+            ["bash", "setup.sh", "chat.example.com", "admin@example.com", "192.168.1.10"],
+            cwd=manual, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for project in (self.project, manual):
+            for name in folders:
+                with self.subTest(project=project.name, folder=name):
+                    self.assertEqual(stat.S_IMODE((project / name).stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE((project / "secrets").stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((project / "data").stat().st_mode), 0o700)
+        self.tokens()
+        result = self.call("check")
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

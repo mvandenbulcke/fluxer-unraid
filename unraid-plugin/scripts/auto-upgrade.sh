@@ -1,5 +1,7 @@
 #!/bin/bash
-# fluxerctl sources this library after it sets the shared settings.
+# fluxerctl sources this library last. It uses upgrade_dir and the upgrade functions from upgrade.sh.
+# From fluxerctl: project_dir, fail, notify_failure, check_runtime, check_project_ownership
+# and project_privacy_error.
 # shellcheck disable=SC2154
 
 auto_upgrade_file="$upgrade_dir/auto-upgrade.json"
@@ -68,6 +70,7 @@ auto_upgrade_stack_running() (
   running=$(docker compose ps --status running --services 2>/dev/null) || return 1
   [[ $'\n'"$desired"$'\n' == *$'\napi\n'* ]] || return 1
   while IFS= read -r service; do
+    # seaweedfs-init runs once at startup and then exits, so it is not expected to run.
     [[ -n "$service" && "$service" != seaweedfs-init ]] || continue
     [[ $'\n'"$running"$'\n' == *$'\n'"$service"$'\n'* ]] || return 1
   done <<< "$desired"
@@ -123,5 +126,5 @@ auto_upgrade_run() {
     fail 'Cannot record the scheduled upgrade attempt.'
   fi
   auto_upgrade_log "Starting the upgrade to $upgrade_target."
-  run_upgrade "$upgrade_target"
+  run_upgrade "$upgrade_target" '' scheduled
 }
