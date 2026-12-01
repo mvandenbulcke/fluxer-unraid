@@ -5,54 +5,100 @@ on:
     tags:
       - "v20*"
 
+# Only the publish job can write to the repository.
 permissions:
-  contents: write
+  contents: read
+
+# Releases run one at a time, so the version order check sees the latest release.
+concurrency:
+  group: release-unraid-plugin
+  cancel-in-progress: false
 
 jobs:
-  release:
-    runs-on: ubuntu-latest
+  check:
+    uses: ./.github/workflows/check.yml
+
+  build:
+    needs: check
+    runs-on: ubuntu-24.04
     steps:
       - name: Check out the release tag
         uses: actions/checkout@v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
-      - name: Check shell scripts
+      - name: Check that the tag is on main
         run: |
-          for script in setup.sh set-tokens.sh start.sh unraid-plugin/scripts/* unraid-plugin/event/docker_started; do
-            bash -n "$script"
-          done
-
-      - name: Check PHP syntax
-        run: |
-          for file in unraid-plugin/include/*.php tests/*.php; do
-            php -l "$file"
-          done
-
-      - name: Check the package and controller
-        run: python3 -m unittest discover -s tests -v
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo '::error::Push the tagged commit to main before you push the release tag.'
+            exit 1
+          fi
 
       - name: Build the plugin
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          python3 tools/build-unraid-plugin.py \
-            --version "${GITHUB_REF_NAME#v}" \
-            --repository "$GITHUB_REPOSITORY"
+          # The notes include every version after the latest published release.
+          latest=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name | select(startswith("v20"))' |
+            LC_ALL=C sort | tail -n 1)
+          options=(--version "${GITHUB_REF_NAME#v}" --repository "$GITHUB_REPOSITORY")
+          if [[ -n "$latest" ]]; then
+            options+=(--since "${latest#v}")
+          fi
+          python3 tools/build-unraid-plugin.py "${options[@]}"
+
+      - name: Save the release files
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: release-files
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Get the release files
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: release-files
+          path: dist
 
       - name: Publish the release files
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+        working-directory: dist
         run: |
           set -euo pipefail
+          export LC_ALL=C
           version="${GITHUB_REF_NAME#v}"
+          sha256sum --check SHA256SUMS
+          # Unraid offers an update only when the new version sorts after the installed one as text.
+          latest=$(gh api --paginate "repos/$GH_REPO/releases" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name | select(startswith("v20"))' |
+            sort | tail -n 1)
+          if [[ -n "$latest" && ! "$version" > "${latest#v}" ]]; then
+            echo "::error::Version $version must sort after the latest release ${latest#v}."
+            exit 1
+          fi
+          # The release notes match the CHANGES section that Unraid shows.
+          python3 -c 'import sys, xml.etree.ElementTree as ET; print(ET.parse(sys.argv[1]).getroot().findtext("CHANGES"))' \
+            fluxer.plg > "$RUNNER_TEMP/release-notes.md"
           gh release create "$GITHUB_REF_NAME" \
-            "dist/fluxer-unraid-${version}.tar.gz" \
-            dist/fluxer.plg \
-            dist/SHA256SUMS \
+            "fluxer-unraid-${version}.tar.gz" \
+            fluxer.plg \
+            SHA256SUMS \
             --verify-tag \
             --title "Fluxer for Unraid ${version}" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
             --generate-notes \
             --latest

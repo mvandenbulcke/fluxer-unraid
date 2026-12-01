@@ -33,9 +33,13 @@ notify_failure() {
   "$notify" -e 'Fluxer' -s "$1" -d "$2" -i 'alert' </dev/null >/dev/null 2>&1 || true
   return 0
 }
+# shellcheck source=upgrade.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/upgrade.sh"
+# shellcheck source=restore.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/restore.sh"
+# shellcheck source=retention.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/retention.sh"
+# shellcheck source=auto-upgrade.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/auto-upgrade.sh"
 # Like Docker Compose, the last assignment wins. One pair of matching outer quotes is removed.
 env_value() {
@@ -75,7 +79,7 @@ check_runtime() {
   (( major > 2 || (major == 2 && (minor > 24 || (minor == 24 && patch >= 4))) )) || fail 'Update Docker Compose to version 2.24.4 or newer.'
   version=$(docker version --format '{{.Server.Version}}' 2>/dev/null) || fail 'Start Docker from Unraid Settings before you start Fluxer.'
   major=${version%%.*}
-  [[ "$major" =~ ^[0-9]+$ ]] && (( major >= 25 )) || fail 'Docker Engine 25 or newer is required.'
+  { [[ "$major" =~ ^[0-9]+$ ]] && (( major >= 25 )); } || fail 'Docker Engine 25 or newer is required.'
   nas_address_ready "${1:-$project_dir/.env}" || fail 'The saved LAN address must belong to this NAS.'
 }
 project_real_path() {
@@ -122,6 +126,12 @@ check_project_privacy() {
   error=$(project_privacy_error)
   [[ -z "$error" ]] || fail "$error"
 }
+# Earlier plugin releases shipped the ingress files in this list. Start and the guided upgrade replace them.
+managed_ingress_list="$plugin_dir/managed-ingress.txt"
+managed_ingress_known() {
+  [[ "$1" =~ ^[0-9a-f]{64}$ && -f "$managed_ingress_list" && ! -L "$managed_ingress_list" ]] &&
+    grep -qxF -- "$1" "$managed_ingress_list"
+}
 check_managed_ingress() {
   local bundled current digest
   bundled="$plugin_dir/bundle/compose.ingress.yml"
@@ -130,11 +140,8 @@ check_managed_ingress() {
   [[ -f "$current" && ! -L "$current" ]] || fail 'The ingress file is missing or uses a symbolic link. Restore compose.ingress.yml before you start Fluxer.'
   cmp -s -- "$bundled" "$current" && return 0
   digest=$(sha256sum -- "$current") || fail 'Cannot check the ingress file.'
-  digest=${digest%% *}
-  case "$digest" in
-    c6e52a07f1512dc2aa023635a78e08bbb6723c9332d50eb22e76c570ff46dd0e|496889bf2a90d982a39d100ad46b00e685467bd8c5d61de6ce9622feee9f060c) ;;
-    *) fail 'The ingress file has local changes. Merge the bundled compose.ingress.yml before you start Fluxer.' ;;
-  esac
+  managed_ingress_known "${digest%% *}" ||
+    fail 'The ingress file has local changes. Merge the bundled compose.ingress.yml before you start Fluxer.'
 }
 update_managed_ingress() {
   local bundled current temporary

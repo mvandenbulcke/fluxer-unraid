@@ -10,3 +10,9 @@ backups/
 dist/
 __pycache__/
 *.pyc
+*.env
+*.key
+/certs/*
+/ca/*
+/caddy.d/sites/*
+/voice/sites.d/*.caddy

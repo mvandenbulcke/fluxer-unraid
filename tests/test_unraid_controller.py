@@ -50,6 +50,7 @@ class UnraidControllerTests(unittest.TestCase):
         bundle.mkdir(parents=True)
         for name in ("setup.sh", "start.sh", ".env.example", "compose.ingress.yml"):
             shutil.copy2(ROOT / name, bundle / name)
+        shutil.copy2(ROOT / "unraid-plugin/managed-ingress.txt", self.plugin / "managed-ingress.txt")
         fakebin = self.base / "bin"
         fakebin.mkdir()
         docker = fakebin / "docker"

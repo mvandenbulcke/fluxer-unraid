@@ -68,6 +68,8 @@ elif 'config' in args:
         config = json.loads(Path(os.environ['FAKE_COMPOSE_CONFIG']).read_text())
         if '-f' in args and os.environ.get('FAKE_STAGE_VOLUME_DRIFT') == '1':
             config['volumes']['postgres-data']['driver_opts']['device'] = '/unexpected/postgres-data'
+        if '-f' in args and os.environ.get('FAKE_STAGE_LAYOUT_DRIFT') == '1':
+            config['services']['api']['ports'] = [{'target': 8080, 'published': '8080'}]
         print(json.dumps(config))
 elif 'pull' in args:
     if os.environ.get('FAKE_PULL_FAIL') == '1':
@@ -672,6 +674,53 @@ class UnraidUpgradeTests(UnraidUpgradeFixture, unittest.TestCase):
         rejected = self.call("upgrade", TARGET)
         self.assertNotEqual(rejected.returncode, 0)
         self.assertIn("unsupported storage settings", rejected.stderr)
+        self.assertNotIn("stop", self.upgrade_commands())
+
+    def test_start_updates_the_managed_ingress_and_keeps_the_upgrade_available(self):
+        # A plugin update can change compose.ingress.yml. Start then replaces the source release's file.
+        source_ingress = self.original["compose.ingress.yml"]
+        (self.plugin / "managed-ingress.txt").write_text(hashlib.sha256(source_ingress).hexdigest() + "\n")
+        self.set_target_file("compose.ingress.yml", b"# compose.ingress.yml from the plugin update\n")
+        self.assertTrue(self.info()["available"])
+        result = self.call("start")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.project / "compose.ingress.yml").read_bytes(), self.target["compose.ingress.yml"])
+        status = self.info()
+        self.assertTrue(status["available"], status)
+        result = self.call("upgrade", TARGET)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_files(self.project, {**self.target, **self.preserved})
+
+    def test_upgrade_replaces_an_older_managed_ingress_file(self):
+        # A project that has not started since a plugin update can keep an older managed ingress file.
+        ingress = self.project / "compose.ingress.yml"
+        older = b"# compose.ingress.yml from an earlier plugin release\n"
+        ingress.write_bytes(older)
+        status = self.info()
+        self.assertFalse(status["available"])
+        self.assertIn("compose.ingress.yml", status["message"])
+        (self.plugin / "managed-ingress.txt").write_text(f"# Earlier releases\n{hashlib.sha256(older).hexdigest()}\n")
+        self.assertTrue(self.info()["available"])
+        result = self.call("upgrade", TARGET)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_files(self.project, {**self.target, **self.preserved})
+        self.assertEqual((self.backup() / "compose.ingress.yml").read_bytes(), older)
+
+    def test_new_ingress_layout_asks_for_start_before_the_upgrade(self):
+        older = b"# compose.ingress.yml from an earlier plugin release\n"
+        (self.project / "compose.ingress.yml").write_bytes(older)
+        (self.plugin / "managed-ingress.txt").write_text(hashlib.sha256(older).hexdigest() + "\n")
+        self.env["FAKE_STAGE_LAYOUT_DRIFT"] = "1"
+        result = self.call("upgrade", TARGET)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Select Start Fluxer to update the managed ingress file, then retry the upgrade.", result.stderr)
+        self.assertEqual(self.upgrade_commands(), ["config", "config"])
+        self.assert_files(self.project, {**self.original, **self.preserved, "compose.ingress.yml": older})
+
+        (self.project / "compose.ingress.yml").write_bytes(self.target["compose.ingress.yml"])
+        result = self.call("upgrade", TARGET)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("changes the Compose layout", result.stderr)
         self.assertNotIn("stop", self.upgrade_commands())
 
 

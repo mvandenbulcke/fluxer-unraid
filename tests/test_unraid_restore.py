@@ -82,6 +82,10 @@ import sys
 args = sys.argv[1:]
 real_mv = os.environ['REAL_MV']
 fault = os.environ.get('FAKE_RENAME_FAULT')
+if args == ['--help'] and os.environ.get('FAKE_NO_NOCOPY') == '1':
+    # Older coreutils have no --no-copy. The restore then renames folders with PHP.
+    print('Usage: mv [OPTION]... SOURCE DEST')
+    sys.exit(0)
 if fault:
     if args == ['--help']:
         print('--no-copy')
@@ -97,6 +101,21 @@ if fault:
             sys.exit(1)
         sys.exit(0)
 os.execv(real_mv, [real_mv, *args])
+'''
+
+RESTORE_PHP = '''#!/usr/bin/env python3
+import os
+from pathlib import Path
+import sys
+
+args = sys.argv[1:]
+with Path(os.environ['FAKE_PHP_LOG']).open('a') as log:
+    log.write(' '.join(args[-2:]) + '\\n')
+if os.environ.get('FAKE_RENAME_FAULT') == 'failed_staged_move' and len(args) >= 2:
+    source, destination = map(Path, args[-2:])
+    if destination == Path(os.environ['FLUXER_PROJECT_DIR']) and source.parent.name.startswith('.restore-stage-'):
+        sys.exit(1)
+os.execv(os.environ['REAL_PHP'], [os.environ['REAL_PHP'], *args])
 '''
 
 
@@ -115,6 +134,11 @@ class UnraidRestoreTests(UnraidUpgradeFixture, unittest.TestCase):
         self.assertIsNotNone(real_mv)
         self.env["REAL_MV"] = real_mv
         self.write_executable(mock.with_name("mv"), RESTORE_MV)
+        real_php = shutil.which("php")
+        if real_php is not None:
+            self.env["REAL_PHP"] = real_php
+            self.env["FAKE_PHP_LOG"] = str(self.base / "php.log")
+            self.write_executable(mock.with_name("php"), RESTORE_PHP)
         self.write_executable(
             mock.with_name("mountpoint"),
             '#!/bin/sh\nfor path; do :; done\n[ -n "$FAKE_MOUNTPOINT" ] && [ "$path" = "$FAKE_MOUNTPOINT" ]\n',
@@ -343,6 +367,26 @@ class UnraidRestoreTests(UnraidUpgradeFixture, unittest.TestCase):
         self.assertFalse((self.backups / "pending").exists())
         self.assertEqual(self.restore_info()["state"], "failed")
         self.assertEqual(self.call("start").returncode, 0)
+
+    def use_php_rename(self):
+        """Hide mv --no-copy, as on older coreutils, so the restore renames folders with PHP."""
+        if "REAL_PHP" not in self.env:
+            self.skipTest("The rename fallback needs PHP.")
+        self.env["FAKE_NO_NOCOPY"] = "1"
+
+    def php_renames(self):
+        log = self.base / "php.log"
+        return log.read_text().splitlines() if log.exists() else []
+
+    def test_php_rename_restores_old_selection_and_preserves_current_project(self):
+        self.use_php_rename()
+        self.test_restores_old_selection_and_preserves_current_project()
+        self.assertTrue(any(line.endswith(" " + str(self.project)) for line in self.php_renames()), self.php_renames())
+
+    def test_php_rename_moves_current_project_back_after_a_failed_swap(self):
+        self.use_php_rename()
+        self.test_failed_swap_moves_current_project_back_before_return()
+        self.assertTrue(any(line.endswith(" " + str(self.project)) for line in self.php_renames()), self.php_renames())
 
     def test_retries_restore_when_interrupted_swap_leaves_live_folder_missing(self):
         old_backup = self.active_and_old_backup()

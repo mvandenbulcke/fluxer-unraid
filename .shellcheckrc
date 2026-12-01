@@ -1,0 +1,5 @@
+# Follow the libraries that fluxerctl sources from its own folder.
+source-path=SCRIPTDIR
+external-sources=true
+# The scripts set umask 077, so mkdir -p keeps new parent folders private on purpose.
+disable=SC2174

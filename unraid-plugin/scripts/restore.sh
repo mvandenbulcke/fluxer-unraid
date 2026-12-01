@@ -1,4 +1,6 @@
 #!/bin/bash
+# fluxerctl sources this library after it sets the shared settings.
+# shellcheck disable=SC2154
 
 restore_status_file="$upgrade_dir/restore-status.json"
 # Each folder a restore moves aside keeps a record of where it came from.
@@ -245,6 +247,7 @@ move_project_directory() {
       mv --no-copy -T -- "$from" "$to"
     else
       # PHP's file wrapper only falls back to a copy for regular files.
+      # shellcheck disable=SC2016 # PHP reads $argv, not the shell.
       php -r 'exit(is_dir($argv[1]) && @rename($argv[1], $argv[2]) ? 0 : 1);' -- "$from" "$to"
     fi
   else
@@ -464,7 +467,7 @@ run_restore() {
   fi
   write_restore_status running starting 'Starting the restored release and waiting for container health checks.'
   sync_upgrade_storage "$project_dir" "$upgrade_dir"
-  cd "$project_dir"
+  cd -- "$project_dir" || upgrade_fail 'Cannot open the project folder.'
   docker compose config --format json > "$restore_stage/live.json" 2>/dev/null ||
     upgrade_fail 'The restored project failed Compose validation before startup.'
   jq -es '.[0] == .[1]' "$restore_stage/candidate.json" "$restore_stage/live.json" >/dev/null 2>&1 ||

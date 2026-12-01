@@ -1,8 +1,10 @@
+import fcntl
 import gzip
 import hashlib
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -57,6 +59,19 @@ FIXTURE_FILES = {
     "unraid-plugin/event/docker_started": b"#!/bin/bash\nexit 0\n",
     "unraid-plugin/images/fluxer.svg": b'<svg xmlns="http://www.w3.org/2000/svg"/>\n',
 }
+PRIVATE_RUNTIME_PATHS = (
+    ".env", "secrets/cloudflare-dns-token", "secrets/cloudflare-tunnel-token",
+    "data/postgres-data/database", "backups/settings.env", "dist/old-release.txt",
+    "certs/server.key", "ca/private.key", "caddy.d/sites/local.caddy",
+    "voice/voice.env", "voice/edge.env", "voice/sites.d/voice.caddy",
+)
+UPGRADE_PATHS = (
+    "docker-compose.yml", "docker-compose.proxy.yml", "compose.unraid.yml",
+    "compose.ingress.yml", "compose.voice-direct.yml", "Caddyfile", ".env.example",
+    "UPSTREAM.json",
+)
+# These absolute paths move into a temporary root when a test runs the generated plugin scripts.
+FAKE_ROOT_PATHS = re.compile(r"(?<![\w.$/@-])/(?:boot|usr/local|var/lock|etc/unraid-version)\b")
 
 
 class UnraidPackageTests(unittest.TestCase):
@@ -75,22 +90,85 @@ class UnraidPackageTests(unittest.TestCase):
         path.write_bytes(contents)
         return path
 
-    def build(self, output=None):
+    def build(self, output=None, version=VERSION, *options):
         return subprocess.run(
             [
                 sys.executable, str(BUILDER),
                 "--source", str(self.source),
                 "--output-dir", str(output or self.output),
                 "--repository", REPOSITORY,
-                "--version", VERSION,
+                "--version", version,
+                *options,
             ],
             text=True, capture_output=True, timeout=20,
         )
 
-    def build_successfully(self, output=None):
-        result = self.build(output)
+    def build_successfully(self, output=None, version=VERSION, *options):
+        result = self.build(output, version, *options)
         self.assertEqual(result.returncode, 0, result.stderr)
         return output or self.output
+
+    def build_repository(self):
+        output = self.base / "repository-output"
+        result = subprocess.run(
+            [sys.executable, str(BUILDER), "--source", str(ROOT), "--output-dir", str(output)],
+            text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return output
+
+    def write_upgrade_manifest(self, ingress_source=None):
+        self.write_source("UPSTREAM.json", b'{"release":"2026.1114.195738"}\n')
+        rows = ["2026.1102.205049\t2026.1114.195738"]
+        for name in UPGRADE_PATHS:
+            digest = hashlib.sha256((self.source / name).read_bytes()).hexdigest()
+            source = ingress_source if name == "compose.ingress.yml" and ingress_source else digest
+            rows.append(f"{name}\t{source}\t{digest}")
+        manifest = ("\n".join(rows) + "\n").encode()
+        self.write_source("unraid-plugin/upgrade.tsv", manifest)
+        return manifest
+
+    def fake_root(self):
+        """Create the Unraid paths that the generated plugin scripts use."""
+        root = self.base / "root"
+        (root / "etc").mkdir(parents=True)
+        (root / "etc/unraid-version").write_text('version="7.1.4"\n')
+        (root / "usr/local/sbin").mkdir(parents=True)
+        update_cron = root / "usr/local/sbin/update_cron"
+        update_cron.write_text(f"#!/bin/bash\necho updated >> '{self.base / 'update_cron.log'}'\n")
+        update_cron.chmod(0o755)
+        (root / "var/lock").mkdir(parents=True)
+        return root
+
+    def run_plugin(self, manifest_path, root, method="install", lock_wait=None):
+        """Run the manifest's FILE steps in order like the Unraid plugin command, inside a fake root."""
+        if shutil.which("flock") is None:
+            self.skipTest("The plugin scripts need flock.")
+        result = None
+        for entry in ET.parse(manifest_path).getroot().findall("FILE"):
+            if entry.get("Method", "install") != method:
+                continue
+            if entry.get("Name"):
+                # The plugin command downloads the archive. Use the one from the build output.
+                target = root / entry.get("Name").lstrip("/")
+                if not target.exists():
+                    shutil.copyfile(manifest_path.with_name(target.name), target)
+                self.assertEqual(hashlib.sha256(target.read_bytes()).hexdigest(), entry.findtext("SHA256"))
+                continue
+            script = FAKE_ROOT_PATHS.sub(lambda match: "@ROOT@" + match.group(0), entry.findtext("INLINE"))
+            script = script.replace(" -C / ", " -C @ROOT@/ ").replace("EUID", "FAKE_EUID")
+            if lock_wait is not None and "flock" in script:
+                self.assertIn("flock -w 60 ", script)
+                script = script.replace("flock -w 60 ", f"flock -w {lock_wait} ")
+            for path in re.findall(r"(?<![\w.$/@-])/[A-Za-z][\w./-]*", script):
+                self.assertEqual(path, "/dev/null", "A plugin script uses a path outside the fake root.")
+            result = subprocess.run(
+                ["bash", "-c", script.replace("@ROOT@", str(root))],
+                env={**os.environ, "FAKE_EUID": "0"}, text=True, capture_output=True, timeout=90,
+            )
+            if result.returncode != 0:
+                break
+        return result
 
     def test_manifest_and_checksums_identify_the_actual_release_artifacts(self):
         self.build_successfully()
@@ -106,6 +184,7 @@ class UnraidPackageTests(unittest.TestCase):
         self.assertEqual(manifest.attrib["name"], "fluxer")
         self.assertEqual(manifest.attrib["version"], VERSION)
         self.assertEqual(manifest.attrib["min"], "7.0.0")
+        self.assertEqual(manifest.attrib["max"], "7.99.99")
         self.assertEqual(manifest.attrib["launch"], "Settings/Fluxer")
         self.assertEqual(
             manifest.attrib["pluginURL"],
@@ -135,12 +214,7 @@ class UnraidPackageTests(unittest.TestCase):
 
     def test_archive_ignores_runtime_secrets_and_unlisted_source_files(self):
         marker = b"PRIVATE-RUNTIME-DATA-MUST-NOT-ENTER-THE-PUBLIC-PACKAGE"
-        for relative in (
-            ".env", "secrets/cloudflare-dns-token", "secrets/cloudflare-tunnel-token",
-            "data/postgres-data/database", "backups/settings.env", "dist/old-release.txt",
-            "certs/server.key", "ca/private.key", "caddy.d/sites/local.caddy",
-            "voice/voice.env", "compose.private.yml", "unlisted-notes.md",
-        ):
+        for relative in (*PRIVATE_RUNTIME_PATHS, "compose.private.yml", "unlisted-notes.md"):
             self.write_source(relative, marker)
         self.build_successfully()
         archive_path = self.output / ARCHIVE_NAME
@@ -171,6 +245,35 @@ class UnraidPackageTests(unittest.TestCase):
         self.assertNotIn("Previous release marker.", changes)
         self.assertNotIn("Install the deployment files and a Settings page.", changes)
 
+    def test_manifest_includes_unpublished_sections_since_the_latest_release(self):
+        # A version that was never published keeps its notes in the next release.
+        self.build_successfully(None, VERSION, "--since", "2026.11.03.7")
+        changes = ET.parse(self.output / "fluxer.plg").getroot().findtext("CHANGES")
+        self.assertIn("Preserve application keys during managed upgrades.", changes)
+        self.assertIn("Previous release marker.", changes)
+        self.assertLess(changes.index("### 2026.11.03.9"), changes.index("### 2026.11.03.8"))
+        self.assertNotIn("Future release marker.", changes)
+        self.build_successfully(self.base / "after-previous", VERSION, "--since", "2026.11.03.8")
+        changes = ET.parse(self.base / "after-previous/fluxer.plg").getroot().findtext("CHANGES")
+        self.assertIn("Preserve application keys during managed upgrades.", changes)
+        self.assertNotIn("Previous release marker.", changes)
+
+    def test_release_version_rejects_two_digit_build_numbers(self):
+        # Unraid compares plugin versions as text, so 2026.11.03.10 sorts before 2026.11.03.9.
+        result = self.build(None, "2026.11.03.10")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("N from 1 to 9", result.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_release_must_sort_after_the_latest_release(self):
+        for index, since in enumerate(("2026.11.03.9", "2026.11.04.1")):
+            with self.subTest(since=since):
+                output = self.base / f"rejected-order-{index}"
+                result = self.build(output, VERSION, "--since", since)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"must sort after the latest release {since}", result.stderr)
+                self.assertFalse(output.exists())
+
     def test_missing_release_notes_prevent_release_artifacts(self):
         self.write_source("CHANGELOG.md", b"# Changes\n\n## 2026.11.03.8\n\n- Previous release marker.\n")
         result = self.build()
@@ -179,18 +282,7 @@ class UnraidPackageTests(unittest.TestCase):
         self.assertFalse(self.output.exists() and any(self.output.iterdir()))
 
     def test_upgrade_manifest_must_match_the_bundled_files(self):
-        self.write_source("UPSTREAM.json", b'{"release":"2026.1114.195738"}\n')
-        upgrade_paths = (
-            "docker-compose.yml", "docker-compose.proxy.yml", "compose.unraid.yml",
-            "compose.ingress.yml", "compose.voice-direct.yml", "Caddyfile", ".env.example",
-            "UPSTREAM.json",
-        )
-        rows = ["2026.1102.205049\t2026.1114.195738"]
-        for name in upgrade_paths:
-            digest = hashlib.sha256((self.source / name).read_bytes()).hexdigest()
-            rows.append(f"{name}\t{digest}\t{digest}")
-        manifest = ("\n".join(rows) + "\n").encode()
-        self.write_source("unraid-plugin/upgrade.tsv", manifest)
+        manifest = self.write_upgrade_manifest()
         self.build_successfully()
         with tarfile.open(self.output / ARCHIVE_NAME, "r:gz") as archive:
             self.assertEqual(archive.extractfile(str(PREFIX / "upgrade.tsv")).read(), manifest)
@@ -199,6 +291,57 @@ class UnraidPackageTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Invalid upgrade checksum: Caddyfile", result.stderr)
         self.assertFalse((self.base / "rejected-upgrade").exists())
+
+    def test_changed_ingress_requires_the_source_digest_in_the_managed_list(self):
+        # Start replaces the source release's ingress file only when it knows the file's digest.
+        shipped = hashlib.sha256(b"services: {} # shipped ingress\n").hexdigest()
+        self.write_upgrade_manifest(ingress_source=shipped)
+        result = self.build(self.base / "rejected-ingress")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unraid-plugin/managed-ingress.txt", result.stderr)
+        self.assertFalse((self.base / "rejected-ingress").exists())
+
+        managed = f"# Earlier ingress files\n{shipped}\n".encode()
+        self.write_source("unraid-plugin/managed-ingress.txt", managed)
+        self.build_successfully()
+        with tarfile.open(self.output / ARCHIVE_NAME, "r:gz") as archive:
+            member = archive.getmember(str(PREFIX / "managed-ingress.txt"))
+            self.assertEqual(member.mode, 0o644)
+            self.assertEqual(archive.extractfile(member).read(), managed)
+
+        self.write_source("unraid-plugin/managed-ingress.txt", managed + b"not-a-digest\n")
+        result = self.build(self.base / "rejected-list")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Invalid digest", result.stderr)
+        self.assertFalse((self.base / "rejected-list").exists())
+
+    def test_every_shipped_ingress_file_is_current_or_managed(self):
+        # Start refuses an ingress file that it does not know. Keep every committed version known.
+        def git(*args):
+            return subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, timeout=30)
+
+        in_ci = os.environ.get("GITHUB_ACTIONS") == "true"
+        if not in_ci and (shutil.which("git") is None or not (ROOT / ".git").exists()):
+            self.skipTest("The ingress history needs a git checkout.")
+        shallow = git("rev-parse", "--is-shallow-repository")
+        if shallow.returncode != 0 or shallow.stdout.strip() != b"false":
+            if in_ci:
+                self.fail(f"Check out the full git history with fetch-depth 0. {shallow.stderr.decode()}")
+            self.skipTest("The ingress history needs the full git history.")
+        known = {hashlib.sha256((ROOT / "compose.ingress.yml").read_bytes()).hexdigest()}
+        known.update(line for line in (ROOT / "unraid-plugin/managed-ingress.txt").read_text().splitlines()
+                     if line and not line.startswith("#"))
+        revisions = git("tag", "--list", "v20*").stdout.decode().split()
+        revisions += git("log", "--format=%H", "HEAD", "--", "compose.ingress.yml").stdout.decode().split()
+        checked = 0
+        for revision in revisions:
+            shipped = git("show", f"{revision}:compose.ingress.yml")
+            if shipped.returncode != 0:
+                continue
+            checked += 1
+            with self.subTest(revision=revision):
+                self.assertIn(hashlib.sha256(shipped.stdout).hexdigest(), known)
+        self.assertGreater(checked, 0)
 
     def test_archive_installs_executable_scripts_and_readable_configuration(self):
         self.build_successfully()
@@ -220,15 +363,12 @@ class UnraidPackageTests(unittest.TestCase):
                 self.assertEqual(member.mode & 0o6000, 0)
 
     def test_repository_package_contains_the_controller_and_its_library(self):
-        output = self.base / "repository-output"
-        result = subprocess.run(
-            [sys.executable, str(BUILDER), "--source", str(ROOT), "--output-dir", str(output)],
-            text=True, capture_output=True, timeout=60,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
+        output = self.build_repository()
         archive_path = next(output.glob("fluxer-unraid-*.tar.gz"))
         with tarfile.open(archive_path, "r:gz") as archive:
-            for relative in ("include/control.php", "include/lib.php", "Fluxer.page", "scripts/fluxerctl"):
+            for relative in (
+                "include/control.php", "include/lib.php", "Fluxer.page", "scripts/fluxerctl", "managed-ingress.txt",
+            ):
                 with self.subTest(relative=relative):
                     member = archive.getmember(str(PREFIX / relative))
                     self.assertEqual(member.mode, 0o755 if relative.startswith("scripts/") else 0o644)
@@ -329,6 +469,103 @@ class UnraidPackageTests(unittest.TestCase):
                     capture_output=True, timeout=10,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_plugin_update_removes_dropped_files_and_old_archives(self):
+        root = self.fake_root()
+        plugin = root / PREFIX
+        flash = root / "boot/config/plugins/fluxer"
+        other_plugin = root / "usr/local/emhttp/plugins/other/Other.page"
+        other_plugin.parent.mkdir(parents=True)
+        other_plugin.write_text("Menu=Settings\n")
+        # The first release ships files that the next release drops.
+        self.write_source("unraid-plugin/include/legacy.php", b"<?php\nexit;\n")
+        self.write_source("unraid-plugin/scripts/old-helper", b"#!/bin/bash\nexit 0\n")
+        first = self.build_successfully(self.base / "first", "2026.11.03.8")
+        result = self.run_plugin(first / "fluxer.plg", root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for relative in ("include/legacy.php", "scripts/old-helper", "bundle/voice/voice.compose.yml"):
+            self.assertTrue((plugin / relative).is_file(), relative)
+        self.assertTrue((flash / "fluxer-unraid-2026.11.03.8.tar.gz").is_file())
+
+        for relative in ("unraid-plugin/include/legacy.php", "unraid-plugin/scripts/old-helper", "voice/voice.compose.yml"):
+            (self.source / relative).unlink()
+        second = self.build_successfully(self.base / "second")
+        result = self.run_plugin(second / "fluxer.plg", root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with tarfile.open(second / ARCHIVE_NAME, "r:gz") as archive:
+            packaged = {member.name.rstrip("/") for member in archive.getmembers()}
+            for member in archive.getmembers():
+                if member.isfile():
+                    self.assertEqual((root / member.name).read_bytes(), archive.extractfile(member).read())
+        installed = {path.relative_to(root).as_posix() for path in plugin.rglob("*")} | {str(PREFIX)}
+        self.assertEqual(installed, packaged)
+        self.assertEqual({path.name for path in flash.iterdir()}, {ARCHIVE_NAME, "backup-retention.cron"})
+        self.assertEqual(
+            (flash / "backup-retention.cron").read_bytes(), FIXTURE_FILES["unraid-plugin/backup-retention.cron"],
+        )
+        self.assertTrue(other_plugin.is_file())
+
+        result = self.run_plugin(second / "fluxer.plg", root, "remove")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("application data remain in place", result.stdout)
+        self.assertFalse(plugin.exists())
+        self.assertFalse(flash.exists())
+        self.assertTrue(other_plugin.is_file())
+        self.assertEqual((self.base / "update_cron.log").read_text().split(), ["updated"] * 3)
+
+    def test_plugin_update_waits_for_a_running_operation(self):
+        # An upgrade or restore reads the bundled files while it holds the controller lock.
+        root = self.fake_root()
+        self.build_successfully()
+        with (root / "var/lock/fluxer-unraid.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = self.run_plugin(self.output / "fluxer.plg", root, lock_wait=1)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("A Fluxer operation is running. Update the plugin after it finishes.", result.stderr)
+        self.assertFalse((root / PREFIX).exists())
+        self.assertFalse((self.base / "update_cron.log").exists())
+
+    def test_manifest_version_range_matches_ca_template(self):
+        manifest = ET.parse(self.build_repository() / "fluxer.plg").getroot()
+        template = ET.parse(ROOT / "templates/fluxer.xml").getroot()
+        for attribute, element in (
+            ("min", "MinVer"), ("max", "MaxVer"), ("pluginURL", "PluginURL"),
+            ("support", "Support"), ("project", "Project"), ("author", "PluginAuthor"),
+        ):
+            with self.subTest(attribute=attribute):
+                self.assertEqual(manifest.attrib[attribute], template.findtext(element))
+
+    def test_default_version_matches_the_newest_changelog_section(self):
+        default = re.search(r'^DEFAULT_VERSION = "([^"]+)"$', BUILDER.read_text(), re.MULTILINE).group(1)
+        newest = next(line[3:] for line in (ROOT / "CHANGELOG.md").read_text().splitlines() if line.startswith("## "))
+        self.assertEqual(default, newest)
+
+    def test_gitignore_covers_private_runtime_paths(self):
+        if shutil.which("git") is None or not (ROOT / ".git").exists():
+            self.skipTest("The ignore rules need a git checkout.")
+        public = (
+            ".env.example", "voice/voice.env.example", "voice/edge.env.example",
+            "voice/sites.d/voice.caddy.example", "compose.ingress.yml", "unraid-plugin/managed-ingress.txt",
+        )
+        result = subprocess.run(
+            ["git", "-C", str(ROOT), "check-ignore", "--no-index", *PRIVATE_RUNTIME_PATHS, *public],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertIn(result.returncode, (0, 1), result.stderr)
+        self.assertEqual(set(result.stdout.split()), set(PRIVATE_RUNTIME_PATHS))
+
+    def test_ca_overview_starts_with_description_and_keeps_attribution(self):
+        # Community Applications cards show only the start of the text.
+        attribution = (
+            "Unraid® is a registered trademark of Lime Technology, Inc. This application is not affiliated "
+            "with, endorsed, or sponsored by Lime Technology, Inc."
+        )
+        for path, element in ((ROOT / "templates/fluxer.xml", "Overview"), (ROOT / "ca_profile.xml", "Profile")):
+            with self.subTest(path=path.name):
+                text = ET.parse(path).getroot().findtext(element)
+                self.assertTrue(text.startswith("Unofficial"), text[:80])
+                self.assertIn(attribution, text[:300])
+                self.assertEqual(text[text.index("Unraid"):][:7], "Unraid®")
 
 
 if __name__ == "__main__":
