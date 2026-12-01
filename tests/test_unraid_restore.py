@@ -688,6 +688,28 @@ class UnraidRestoreTests(UnraidUpgradeFixture, unittest.TestCase):
         self.assertEqual(state["backups"], [])
         self.assertIn(f"The backup folder {self.backups} must belong to root and use mode 700.", state["message"])
 
+    def test_unusable_backup_folders_are_reported_instead_of_no_backups(self):
+        # A permission change can hide every backup. The card must not say that none exist.
+        old_backup = self.active_and_old_backup()
+        old_backup.parent.chmod(0o777)
+        state = self.restore_info()
+        self.assertEqual(state["state"], "unavailable")
+        self.assertFalse(state["available"])
+        self.assertEqual(state["backups"], [])
+        self.assertEqual(
+            state["message"],
+            f"The backups in {self.backups} cannot be used. Each backup folder must belong to root, "
+            "use mode 700, and hold a complete copy of the project.",
+        )
+
+        old_backup.parent.chmod(0o700)
+        state = self.restore_info()
+        self.assertEqual([entry["id"] for entry in state["backups"]], [OLDER])
+        self.assertTrue(state["available"])
+
+        shutil.rmtree(old_backup.parent)
+        self.assertEqual(self.restore_info()["message"], "No local Fluxer deployment backups are available.")
+
     def test_next_restore_removes_stale_copies_but_keeps_preserved_projects(self):
         old_backup = self.active_and_old_backup()
         stale = self.backups / ".restore-stage-AbC123"

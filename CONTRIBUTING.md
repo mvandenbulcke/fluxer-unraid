@@ -2,7 +2,7 @@
 
 Unraid® is a registered trademark of Lime Technology, Inc. This application is not affiliated with, endorsed, or sponsored by Lime Technology, Inc.
 
-This repository packages an unofficial beta plugin for Unraid 7. Keep changes within the installer, controller, local Compose overrides, tests, and documentation. Community Applications received the beta submission on November 3, 2026. Manual review remains pending. The beta has no approved Apps listing yet.
+This repository packages an unofficial beta plugin for Unraid 7. Keep changes within the installer, controller, local Compose overrides, tests, and documentation. The beta was submitted to Community Applications on November 3, 2026. This repository records no Apps approval.
 
 ## Propose a change
 
@@ -18,32 +18,42 @@ Keep the official upstream bundle separate from local packaging changes. `UPSTRE
 
 ## Required checks
 
-Use Bash, Python 3.11 or newer, PHP, jq, and OpenSSL for these checks:
+Use Bash, Python 3.11 or newer, PHP, jq, OpenSSL, and ShellCheck 0.11 for these checks. Ubuntu 24.04 has bash 5.2, like Unraid 7.0 and 7.1. GitHub runs the same checks there and on the latest Ubuntu.
 
 ```bash
 for script in setup.sh set-tokens.sh start.sh unraid-plugin/scripts/* unraid-plugin/event/docker_started; do
   bash -n "$script" || exit
 done
-php -l unraid-plugin/include/control.php
+shellcheck setup.sh set-tokens.sh start.sh unraid-plugin/scripts/* unraid-plugin/event/docker_started
+for file in unraid-plugin/include/*.php tests/*.php; do php -l "$file" || exit; done
 python3 -m unittest discover -s tests -v
 python3 tools/build-unraid-plugin.py
 git diff --check
 ```
 
-The builder uses the version and repository defaults in its source. Add a matching `## YYYY.MM.DD.N` section to [CHANGELOG.md](CHANGELOG.md) before a release build or tag. For a release, pass the intended version and repository as described in [PUBLISHING.md](PUBLISHING.md). The GitHub checks must pass for the final commit.
+ShellCheck reads its settings from `.shellcheckrc`. GitHub installs it with `pipx run --spec shellcheck-py==0.11.0.1 shellcheck`. The test suite takes about a minute. To run four test modules at a time, as GitHub does:
+
+```bash
+cd tests && printf '%s\n' test_*.py | sed 's/\.py$//' | xargs -P 4 -n 1 python3 -m unittest
+```
+
+The tests run on Linux, like Unraid. Each test module also runs alone, such as `python3 -m unittest tests/test_unraid_restore.py`. The shared fixtures are in `tests/fixtures.py`. The tests point the controller at temporary folders with these variables, which exist only for tests: `FLUXER_PLUGIN_DIR`, `FLUXER_PROJECT_DIR`, `FLUXER_LOCK_FILE`, `FLUXER_STATE_DIR`, `FLUXER_START_TIMEOUT`, `FLUXER_ARRAY_MOUNT`, `FLUXER_MOUNT_ROOT`, and `FLUXER_NOTIFY_SCRIPT`.
+
+The builder uses the version and repository defaults in its source. Record changes under `## Unreleased` at the top of [CHANGELOG.md](CHANGELOG.md). Before a release build or tag, rename that section to `## YYYY.MM.DD.N` and set `DEFAULT_VERSION` in `tools/build-unraid-plugin.py` to the same version. A package test checks that they match. For a release, pass the intended version and repository as described in [PUBLISHING.md](PUBLISHING.md). The GitHub checks must pass for the final commit.
 
 The GitHub release page records the current public version. Keep release and submission claims consistent with their recorded results.
 
-Changes to runtime behavior also need a separate Unraid 7 test system. Check installation, start, stop, update, and restart behavior for the affected path. Confirm that application keys and data remain unchanged. Record tests that you cannot complete.
+Changes to runtime behavior also need a separate Unraid 7 test system. Check installation, start, stop, update, and restart behavior for the affected path. Confirm that application keys and data remain unchanged. Record tests that you cannot complete in the [test record](docs/manual-deployment.md#checks). Keep test results there, and link to it from other documents.
 
-The operator reported successful voice and video calls. Text chat remains unconfirmed after a possible desktop delay. Certificate renewal through the VPN alone remains untested. Do not describe these reports as independent maintainer tests. See the [recorded deployment checks](docs/manual-deployment.md#checks).
+The test record separates operator reports from maintainer tests. Do not describe operator reports as independent maintainer tests.
 
 ## Report a bug
 
 Include these details in [GitHub Issues](https://github.com/mvandenbulcke/fluxer-unraid/issues):
 
 - Plugin and Unraid versions.
-- Docker Engine, Docker Compose, and bundled Fluxer versions, if known.
+- Docker Engine and Docker Compose versions, and the installed and bundled Fluxer releases from **Settings > Fluxer**, if known.
+- For an upgrade or restore problem, its status message and whether automatic upgrades are on.
 - Steps that cause the problem, expected behavior, and actual behavior.
 - The affected service and its health state.
 - A short relevant log excerpt after removing secrets and personal details.

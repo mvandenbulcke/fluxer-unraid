@@ -6,7 +6,7 @@ body:
     attributes:
       value: |
         This unofficial beta supports Unraid 7 only. Search existing issues before creating a report.
-        Community Applications submission remains on hold.
+        The beta was submitted to Community Applications on November 3, 2026. This repository records no Apps approval.
         Include only short relevant log excerpts after removing secrets and personal details.
         Never include .env files, tokens, setup keys, passwords, complete Compose output, or Docker inspect output.
         Remove personal email addresses, hostnames, and IP addresses from logs.
@@ -28,11 +28,12 @@ body:
     id: other_versions
     attributes:
       label: Other versions
-      description: Enter unknown for any version you cannot find.
+      description: Enter unknown for any version you cannot find. Settings > Fluxer shows both Fluxer releases under Application upgrade.
       value: |
         Docker Engine:
         Docker Compose:
-        Bundled Fluxer:
+        Installed Fluxer release:
+        Bundled Fluxer release:
   - type: textarea
     id: problem
     attributes:
@@ -49,6 +50,11 @@ body:
         Affected service and health state:
     validations:
       required: true
+  - type: textarea
+    id: operation_status
+    attributes:
+      label: Upgrade, restore, and automatic upgrade status
+      description: For an upgrade, restore, or backup problem, copy the status messages from Settings > Fluxer. Say whether automatic upgrades are on.
   - type: textarea
     id: logs
     attributes:

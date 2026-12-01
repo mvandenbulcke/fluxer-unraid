@@ -71,6 +71,12 @@ class UnraidSettingsPageTests(unittest.TestCase):
             with self.subTest(guide=guide):
                 self.assertIn(guide, links)
 
+    def test_setup_message_names_start_before_the_tunnel_route(self):
+        # Cloudflare can ask for a connected connector before it accepts a route. Start runs the connector.
+        message = re.search(r"'(Setup saved\.[^']*)'", CONTROL.read_text()).group(1)
+        self.assertLess(message.index("Start Fluxer"), message.index("Cloudflare Tunnel route"))
+        self.assertIn('<td role="heading" aria-level="3">Cloudflare Tunnel route</td>', self.page)
+
     def test_documentation_links_point_to_existing_sections(self):
         links = re.findall(rf'href="{re.escape(DOCS_URL)}([^"#]+)(?:#([^"]+))?"', self.page)
         self.assertGreaterEqual(len(links), 3)

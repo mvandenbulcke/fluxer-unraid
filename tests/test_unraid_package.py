@@ -263,6 +263,17 @@ class UnraidPackageTests(unittest.TestCase):
         self.assertIn("Preserve application keys during managed upgrades.", changes)
         self.assertNotIn("Previous release marker.", changes)
 
+    def test_unreleased_changelog_section_is_never_shipped(self):
+        # CHANGELOG.md collects changes under Unreleased until a release renames the section.
+        changelog = FIXTURE_FILES["CHANGELOG.md"].replace(
+            b"# Changes\n\n", b"# Changes\n\n## Unreleased\n\n- Unreleased change marker.\n\n", 1,
+        )
+        self.write_source("CHANGELOG.md", changelog)
+        self.build_successfully(None, VERSION, "--since", "2026.11.03.7")
+        changes = ET.parse(self.output / "fluxer.plg").getroot().findtext("CHANGES")
+        self.assertIn("Preserve application keys during managed upgrades.", changes)
+        self.assertNotIn("Unreleased", changes)
+
     def test_release_version_rejects_two_digit_build_numbers(self):
         # Unraid compares plugin versions as text, so 2026.11.03.10 sorts before 2026.11.03.9.
         result = self.build(None, "2026.11.03.10")
@@ -661,8 +672,14 @@ class UnraidPackageTests(unittest.TestCase):
 
     def test_default_version_matches_the_newest_changelog_section(self):
         default = re.search(r'^DEFAULT_VERSION = "([^"]+)"$', BUILDER.read_text(), re.MULTILINE).group(1)
-        newest = next(line[3:] for line in (ROOT / "CHANGELOG.md").read_text().splitlines() if line.startswith("## "))
-        self.assertEqual(default, newest)
+        headings = [line[3:] for line in (ROOT / "CHANGELOG.md").read_text().splitlines() if line.startswith("## ")]
+        # Changes wait under an Unreleased section at the top until the release gets its version.
+        if headings and headings[0] == "Unreleased":
+            headings = headings[1:]
+        self.assertNotIn("Unreleased", headings)
+        self.assertEqual(default, headings[0])
+        # The builder ships no notes for the Unreleased section.
+        self.assertTrue(all(re.fullmatch(r"\d{4}\.\d{2}\.\d{2}\.[1-9]", heading) for heading in headings), headings)
 
     def test_gitignore_covers_private_runtime_paths(self):
         if shutil.which("git") is None or not (ROOT / ".git").exists():

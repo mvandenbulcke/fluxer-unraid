@@ -148,7 +148,7 @@ restore_preserved_records() {
 }
 
 restore_info() {
-  local previous state phase message backups preserved rename_error marker available=false locked=false
+  local previous state phase message backups preserved rename_error marker directory available=false locked=false
   if ! command -v jq >/dev/null; then
     printf '%s\n' '{"backups":[],"available":false,"state":"unavailable","message":"Restore requires jq."}'
     return 0
@@ -209,6 +209,13 @@ restore_info() {
       else
         state=idle
         message='No local Fluxer deployment backups are available.'
+        # The list leaves out backups with unsafe permissions or missing files. Say that they exist.
+        for directory in "$upgrade_dir"/backup-*; do
+          [[ -d "$directory" ]] || continue
+          state=unavailable
+          message="The backups in $upgrade_dir cannot be used. Each backup folder must belong to root, use mode 700, and hold a complete copy of the project."
+          break
+        done
       fi
     fi
     if [[ -n "$rename_error" && "$backups" != '[]' ]]; then

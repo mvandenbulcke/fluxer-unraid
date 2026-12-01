@@ -504,13 +504,24 @@ esac
         ingress = self.project / "compose.ingress.yml"
         custom = ingress.read_bytes() + b"\n# Local changes\n"
         ingress.write_bytes(custom)
+        bundled = self.plugin / "bundle/compose.ingress.yml"
         for action in ("check", "start"):
             with self.subTest(action=action):
                 result = self.call(action)
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn("local changes", result.stderr)
+                # A merged file is still refused, so the message names the file that Start accepts.
+                self.assertIn(
+                    f"The ingress file has local changes. Back up compose.ingress.yml, replace it with the bundled copy at {bundled}, then start Fluxer.",
+                    result.stderr,
+                )
+                self.assertNotIn("Merge", result.stderr)
                 self.assertEqual(ingress.read_bytes(), custom)
         self.assertNotIn("compose up", self.docker_log())
+        # The documented fix: replace the file with the bundled copy.
+        shutil.copyfile(bundled, ingress)
+        result = self.call("check")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Fluxer is ready to start.", result.stdout)
 
     def test_symlink_ingress_prevents_start_without_changing_target(self):
         self.prepare()
