@@ -489,13 +489,15 @@ check_local_upgrade_storage() {
   # An exclusive share reaches the project through a symbolic link. Accept both paths.
   # Ingress files before the Traefik file provider also mount the Docker socket.
   canonical=$(project_real_path) || upgrade_fail 'Cannot check the project folder.'
+  # jq 1.8 binds "A and B as $x" as "(A and B) as $x", and jq 1.7 as "A and (B as $x)".
+  # Keep each binding in parentheses so both versions read the filter the same way.
   if ! jq -e --arg root "$project_dir" --arg canonical "$canonical" --argjson keys "$storage_keys" '
     def in_project: . as $path | any($root, $canonical; . as $base | $path | startswith($base + "/"));
     .name == "fluxer" and (.services | has("api")) and (.volumes | keys == $keys) and
     (all(.volumes | to_entries[]; .key as $key | .value |
       .name == ("fluxer_" + $key) and .driver == "local" and (.external // false) == false and
-      .driver_opts as $options |
-      any($root, $canonical; $options == {device: (. + "/data/" + $key), type: "none", o: "bind"}))) and
+      (.driver_opts as $options |
+        any($root, $canonical; $options == {device: (. + "/data/" + $key), type: "none", o: "bind"})))) and
     (all(.services[].volumes[]?; .type != "bind" or .source == "/var/run/docker.sock" or
       (.source | in_project))) and
     (.services.api.environment |
