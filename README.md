@@ -33,7 +33,9 @@ The guided upgrade, restore, backup retention, and automatic upgrades from the 2
 
 ## Upgrades, backups, and restore
 
-The plugin bundles Fluxer `2026.1114.195738`. [Bundle source and checksum](UPSTREAM.json). **Upgrade Fluxer** in **Settings > Fluxer** supports one release pair, `2026.1102.205049` to `2026.1114.195738`. It downloads the new release before downtime and saves a local backup before it changes any files. Use the manual procedure for other release pairs or custom deployments. [Upgrade instructions](docs/installation.md#upgrade-the-fluxer-application)
+The plugin bundles Fluxer `2026.1124.80040`. [Bundle source and checksum](UPSTREAM.json). **Upgrade Fluxer** in **Settings > Fluxer** upgrades `2026.1102.205049` and `2026.1114.195738` to it. It downloads the new release before downtime and saves a local backup before it changes any files. Use the manual procedure for other releases or custom deployments. [Upgrade instructions](docs/installation.md#upgrade-the-fluxer-application)
+
+Fluxer `2026.1124.80040` is the last release with this multi-container layout. Fluxer releases from `2026.1127` run as one container, and upstream no longer updates the older layout, security fixes included. The plugin does not support the new layout yet.
 
 Each upgrade backup can be restored from the same page. Optional settings remove old backups and apply supported upgrades at night. See [Restore a backup](docs/installation.md#restore-an-upgrade-backup), [Backup retention](docs/installation.md#set-a-backup-retention-period), and [Automatic upgrades](docs/installation.md#enable-automatic-upgrades).
 

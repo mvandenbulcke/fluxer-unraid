@@ -92,6 +92,16 @@ class UnraidAutomaticUpgradeTests(UnraidUpgradeFixture, unittest.TestCase):
         self.success("auto_upgrade_run")
         self.assertEqual(self.upgrade_commands().count("up"), runs)
 
+    def test_scheduled_upgrade_uses_the_block_for_the_installed_release(self):
+        other = "2026.1114.195738"
+        other_files = {name: self.versioned_contents(name, other) for name in self.original}
+        self.write_manifest([*self.manifest_rows(other, other_files), "", *self.manifest_rows()])
+        self.enable()
+        output = self.success("auto_upgrade_run")
+        self.assertRegex(output, rf"\n{DATED}Completed the upgrade to {TARGET}\.\n$")
+        self.assertEqual(self.auto_info(), {"enabled": True, "last_attempt": TARGET})
+        self.assert_files(self.project, {**self.target, **self.preserved})
+
     def test_no_upgrade_when_plugin_has_stopped_fluxer(self):
         self.enable()
         (self.project / ".unraid-autostart").unlink()

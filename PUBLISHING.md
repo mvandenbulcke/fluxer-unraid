@@ -15,11 +15,11 @@ The [GitHub release page](https://github.com/mvandenbulcke/fluxer-unraid/release
 1. Get the target Compose archive from Fluxer. Check its SHA256 against the release asset metadata.
 2. Update the upstream deployment files and `UPSTREAM.json`. Keep the local overrides separate.
 3. Compare the active `KEY=` lines of the source and target `.env.example`. Add each new secret to the generator in `setup.sh`, so new setups get a value. The guided and scheduled upgrades refuse a release that adds settings an existing `.env` lacks. Document the manual steps for those settings.
-4. In `unraid-plugin/upgrade.tsv`, put the source and target releases on the first line, separated by a tab.
-5. List each deployment path, source SHA256, and target SHA256, separated by tabs. Use the files from the shipped source release to get its checksums.
+4. In `unraid-plugin/upgrade.tsv`, add one block for each source release that the guided upgrade supports. Separate the blocks with a blank line. Each block starts with the source and target releases, separated by a tab. All blocks use the same target, the bundled release.
+5. In each block, list each deployment path, source SHA256, and target SHA256, separated by tabs. Use the files that the plugin shipped with that source release to get its checksums.
 6. Test the upgrade and backup recovery on a separate Unraid system before publishing. Record the result in the [test record](docs/manual-deployment.md#checks).
 
-The builder checks the target files against the manifest. The guided upgrade checks the installed files before it stops the stack. If the layout or source release needs manual steps, document those steps before publishing.
+The builder checks the target files against the manifest. The guided upgrade uses the block for the installed release and checks the installed files before it stops the stack. Fluxer drops the leading zeros of the release time, as in `2026.1124.80040`, so the plugin compares the parts of a release as numbers. The upgrade refuses a release that changes the Compose services, volumes, networks, mounts or ports. It ignores the SELinux relabel option `:z`, which does not change which folder a mount uses. If the layout or source release needs manual steps, document those steps before publishing.
 
 ## Change the managed ingress file
 
@@ -87,6 +87,6 @@ The [naming policy](https://unraid.net/policies) requires the trademark attribut
 
 Use [GitHub Issues](https://github.com/mvandenbulcke/fluxer-unraid/issues) for package support. Request versions, reproduction steps, service health, and short redacted log excerpts. Never request `.env`, token files, setup keys, full Compose output, or Docker inspect output.
 
-Installing a plugin package makes its bundled release available. Use **Upgrade Fluxer** to apply a supported release pair. See the [manual deployment guide](docs/manual-deployment.md#storage-and-updates) for other deployments.
+Installing a plugin package makes its bundled release available. Use **Upgrade Fluxer** to upgrade a supported source release. See the [manual deployment guide](docs/manual-deployment.md#storage-and-updates) for other deployments.
 
 Plugin removal keeps application data and containers. Stop Fluxer before removing its management plugin.

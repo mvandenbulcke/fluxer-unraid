@@ -11,7 +11,7 @@ auto_upgrade_info() {
     jq -ces '
       select(length == 1) | .[0] |
       select(type == "object" and (.enabled | type == "boolean") and
-        (.last_attempt == null or (.last_attempt | strings | test("^[0-9]{4}\\.[0-9]{4}\\.[0-9]{6}$")))) |
+        (.last_attempt == null or (.last_attempt | strings | test("^[0-9]{4}\\.[0-9]{4}\\.[0-9]{1,6}$")))) |
       {enabled,last_attempt}' "$auto_upgrade_file" 2>/dev/null && return 0
   fi
   printf '%s\n' '{"enabled":false,"last_attempt":null}'
@@ -84,10 +84,10 @@ auto_upgrade_run() {
   [[ -f "$project_dir/.env" && ! -L "$project_dir/.env" ]] || return 0
   settings=$(auto_upgrade_info)
   jq -e '.enabled' <<< "$settings" >/dev/null || return 0
-  read_upgrade_manifest || return 0
+  installed=$(release_version "$project_dir/UPSTREAM.json") || return 0
+  read_upgrade_manifest "$installed" || return 0
   last=$(jq -r '.last_attempt // ""' <<< "$settings")
   [[ "$last" != "$upgrade_target" ]] || return 0
-  installed=$(release_version "$project_dir/UPSTREAM.json") || return 0
   bundled=$(release_version "$upgrade_bundle/UPSTREAM.json") || return 0
   [[ "$installed" == "$upgrade_source" && "$bundled" == "$upgrade_target" ]] || return 0
   # Skipped runs do not use up the one attempt for this release.
