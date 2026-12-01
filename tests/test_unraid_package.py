@@ -1,6 +1,7 @@
 import fcntl
 import gzip
 import hashlib
+import io
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -128,9 +129,9 @@ class UnraidPackageTests(unittest.TestCase):
         self.write_source("unraid-plugin/upgrade.tsv", manifest)
         return manifest
 
-    def fake_root(self):
+    def fake_root(self, name="root"):
         """Create the Unraid paths that the generated plugin scripts use."""
-        root = self.base / "root"
+        root = self.base / name
         (root / "etc").mkdir(parents=True)
         (root / "etc/unraid-version").write_text('version="7.1.4"\n')
         (root / "usr/local/sbin").mkdir(parents=True)
@@ -155,20 +156,24 @@ class UnraidPackageTests(unittest.TestCase):
                     shutil.copyfile(manifest_path.with_name(target.name), target)
                 self.assertEqual(hashlib.sha256(target.read_bytes()).hexdigest(), entry.findtext("SHA256"))
                 continue
-            script = FAKE_ROOT_PATHS.sub(lambda match: "@ROOT@" + match.group(0), entry.findtext("INLINE"))
-            script = script.replace(" -C / ", " -C @ROOT@/ ").replace("EUID", "FAKE_EUID")
-            if lock_wait is not None and "flock" in script:
-                self.assertIn("flock -w 60 ", script)
-                script = script.replace("flock -w 60 ", f"flock -w {lock_wait} ")
-            for path in re.findall(r"(?<![\w.$/@-])/[A-Za-z][\w./-]*", script):
-                self.assertEqual(path, "/dev/null", "A plugin script uses a path outside the fake root.")
-            result = subprocess.run(
-                ["bash", "-c", script.replace("@ROOT@", str(root))],
-                env={**os.environ, "FAKE_EUID": "0"}, text=True, capture_output=True, timeout=90,
-            )
+            result = self.run_inline(entry.findtext("INLINE"), root, lock_wait)
             if result.returncode != 0:
                 break
         return result
+
+    def run_inline(self, script, root, lock_wait=None):
+        """Run one INLINE script of the manifest as root inside the fake root."""
+        script = FAKE_ROOT_PATHS.sub(lambda match: "@ROOT@" + match.group(0), script)
+        script = script.replace(" -C / ", " -C @ROOT@/ ").replace("EUID", "FAKE_EUID")
+        if lock_wait is not None and "flock" in script:
+            self.assertIn("flock -w 60 ", script)
+            script = script.replace("flock -w 60 ", f"flock -w {lock_wait} ")
+        for path in re.findall(r"(?<![\w.$/@-])/[A-Za-z][\w./-]*", script):
+            self.assertEqual(path, "/dev/null", "A plugin script uses a path outside the fake root.")
+        return subprocess.run(
+            ["bash", "-c", script.replace("@ROOT@", str(root))],
+            env={**os.environ, "FAKE_EUID": "0"}, text=True, capture_output=True, timeout=90,
+        )
 
     def test_manifest_and_checksums_identify_the_actual_release_artifacts(self):
         self.build_successfully()
@@ -243,7 +248,6 @@ class UnraidPackageTests(unittest.TestCase):
         self.assertIn("Check outbound tunnel access before the public test.", changes)
         self.assertNotIn("Future release marker.", changes)
         self.assertNotIn("Previous release marker.", changes)
-        self.assertNotIn("Install the deployment files and a Settings page.", changes)
 
     def test_manifest_includes_unpublished_sections_since_the_latest_release(self):
         # A version that was never published keeps its notes in the next release.
@@ -291,6 +295,54 @@ class UnraidPackageTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Invalid upgrade checksum: Caddyfile", result.stderr)
         self.assertFalse((self.base / "rejected-upgrade").exists())
+
+    def test_upgrade_manifest_rejects_duplicate_rows_and_wrong_release_order(self):
+        rows = self.write_upgrade_manifest().decode().splitlines()
+        target = "2026.1114.195738"
+        for index, (case, broken, message) in enumerate((
+            ("duplicate row", [*rows[:-1], rows[1]], "Unexpected or duplicate upgrade file: docker-compose.yml"),
+            ("missing row", rows[:-1], "The upgrade manifest must cover all deployment files."),
+            ("same release", [f"{target}\t{target}", *rows[1:]], "a newer target release"),
+            ("older target", [f"{target}\t2026.1102.205049", *rows[1:]], "a newer target release"),
+        )):
+            with self.subTest(case=case):
+                self.write_source("unraid-plugin/upgrade.tsv", ("\n".join(broken) + "\n").encode())
+                output = self.base / f"rejected-manifest-{index}"
+                result = self.build(output)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertFalse(output.exists())
+
+    def test_installer_rejects_archive_paths_outside_the_plugin_folder(self):
+        if shutil.which("flock") is None:
+            self.skipTest("The plugin scripts need flock.")
+        self.build_successfully()
+        install = next(
+            entry.findtext("INLINE") for entry in ET.parse(self.output / "fluxer.plg").getroot().findall("FILE")
+            if "tar -xzf" in (entry.findtext("INLINE") or "")
+        )
+        for index, (member, message) in enumerate((
+            (f"{PREFIX}/../../../../../../escape.txt", "The Fluxer package contains an invalid path."),
+            (f"{PREFIX}/./scripts/fluxerctl", "The Fluxer package contains an invalid path."),
+            ("etc/escape.txt", "The Fluxer package contains an unexpected path."),
+        )):
+            with self.subTest(member=member):
+                root = self.fake_root(f"root-{index}")
+                archive = root / "boot/config/plugins/fluxer" / ARCHIVE_NAME
+                archive.parent.mkdir(parents=True)
+                with tarfile.open(archive, "w:gz") as crafted:
+                    folder = tarfile.TarInfo(str(PREFIX))
+                    folder.type = tarfile.DIRTYPE
+                    crafted.addfile(folder)
+                    escape = tarfile.TarInfo(member)
+                    escape.size = 7
+                    crafted.addfile(escape, io.BytesIO(b"escaped"))
+                result = self.run_inline(install, root)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertFalse((root / PREFIX).exists())
+                self.assertEqual(list(self.base.rglob("escape.txt")), [])
+                self.assertFalse((self.base / "update_cron.log").exists())
 
     def test_changed_ingress_requires_the_source_digest_in_the_managed_list(self):
         # Start replaces the source release's ingress file only when it knows the file's digest.

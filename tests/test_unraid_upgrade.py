@@ -2,335 +2,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import stat
-import subprocess
-import tempfile
+import sys
 import unittest
 
-
-ROOT = Path(__file__).resolve().parents[1]
-SOURCE = "2026.1102.205049"
-TARGET = "2026.1114.195738"
-COMPOSE_FILES = (
-    "docker-compose.yml",
-    "docker-compose.proxy.yml",
-    "compose.unraid.yml",
-    "compose.ingress.yml",
-    "compose.voice-direct.yml",
-)
-MANAGED_FILES = (*COMPOSE_FILES, "Caddyfile", ".env.example", "UPSTREAM.json")
-REPLACED_FILES = {"docker-compose.yml", "Caddyfile", ".env.example", "UPSTREAM.json"}
-DATA_VOLUMES = (
-    "edge-data", "edge-config", "postgres-data", "valkey-data", "nats-data",
-    "meilisearch-data", "seaweedfs-data", "media-proxy-tmp",
-)
-LIVE_FILES = {
-    "secrets/cloudflare-dns-token": b"private-test-dns-token",
-    "secrets/cloudflare-tunnel-token": b"private-test-tunnel-token",
-    "data/postgres-data/PG_VERSION": b"16\n",
-    "data/seaweedfs-data/uploads.test": b"user upload",
-    "data/traefik-acme/acme.json": b"certificate data",
-    "caddy.d/sites/custom.caddy": b"local proxy override",
-}
-
-DOCKER = '''#!/usr/bin/env python3
-import json
-import os
-from pathlib import Path
-import sys
-
-args = sys.argv[1:]
-if not args:
-    sys.exit(90)
-with Path(os.environ['FAKE_DOCKER_LOG']).open('a') as log:
-    log.write(json.dumps(args) + '\\n')
-project = Path(os.environ['FLUXER_PROJECT_DIR'])
-if args == ['version', '--format', '{{.Server.Version}}']:
-    print('29.0.0')
-elif args[:2] == ['ps', '-a']:
-    if 'com.docker.compose.project.config_files' in args[-1]:
-        filenames = os.environ['FAKE_COMPOSE_FILES'].split(':')
-        print('mockid|' + ','.join(str(project / name) for name in filenames))
-    else:
-        print(os.environ.get('FAKE_PROJECT_OWNER', str(project)))
-elif args[0] == 'ps' or args[:2] == ['volume', 'ls']:
-    started = os.environ.get('FAKE_RUNNING_AFTER_UP') == '1' and any(
-        '"up"' in line for line in Path(os.environ['FAKE_DOCKER_LOG']).read_text().splitlines())
-    if args[0] == 'ps' and (os.environ.get('FAKE_STILL_RUNNING') == '1' or started):
-        print('0123456789ab')
-elif args[:2] == ['compose', 'version']:
-    print('2.40.0')
-elif args[0] != 'compose':
-    sys.exit(91)
-elif 'config' in args:
-    if '--quiet' not in args:
-        config = json.loads(Path(os.environ['FAKE_COMPOSE_CONFIG']).read_text())
-        if '-f' in args and os.environ.get('FAKE_STAGE_VOLUME_DRIFT') == '1':
-            config['volumes']['postgres-data']['driver_opts']['device'] = '/unexpected/postgres-data'
-        if '-f' in args and os.environ.get('FAKE_STAGE_LAYOUT_DRIFT') == '1':
-            config['services']['api']['ports'] = [{'target': 8080, 'published': '8080'}]
-        print(json.dumps(config))
-elif 'pull' in args:
-    if os.environ.get('FAKE_PULL_FAIL') == '1':
-        print('pull diagnostic includes private-test-tunnel-token', file=sys.stderr)
-        sys.exit(1)
-elif 'stop' in args:
-    if os.environ.get('FAKE_STOP_CHMOD'):
-        os.chmod(os.environ['FAKE_STOP_CHMOD'], 0o666)
-elif 'up' in args:
-    if os.environ.get('FAKE_HEALTH_FAIL') == '1' and '--wait' in args:
-        print('service failed its health check', file=sys.stderr)
-        sys.exit(1)
-elif 'ps' in args:
-    print('api: running (healthy)')
-else:
-    sys.exit(92)
-'''
-
-
-class UnraidUpgradeFixture:
-    def setUp(self):
-        # Like a root shell on Unraid. The controller refuses project files that other users can change.
-        self.addCleanup(os.umask, os.umask(0o022))
-        workspace = tempfile.TemporaryDirectory(prefix="fluxer-upgrade-test-")
-        self.addCleanup(workspace.cleanup)
-        self.base = Path(workspace.name).resolve()
-        self.plugin = self.base / "plugin"
-        self.project = self.base / "appdata" / "fluxer"
-        self.canonical = self.project
-        self.backups = self.project.with_name("fluxer-upgrades")
-        self.project.mkdir(parents=True, mode=0o700)
-        self.bundle = self.plugin / "bundle"
-        self.bundle.mkdir(parents=True)
-        shutil.copytree(ROOT / "unraid-plugin" / "scripts", self.plugin / "scripts")
-        self.controller = self.plugin / "scripts" / "fluxerctl"
-
-        self.original = {name: self.versioned_contents(name, SOURCE) for name in MANAGED_FILES}
-        self.target = {name: self.versioned_contents(name, TARGET) for name in MANAGED_FILES}
-        manifest_rows = [f"{SOURCE}\t{TARGET}"]
-        for name in MANAGED_FILES:
-            old, new = self.original[name], self.target[name]
-            (self.project / name).write_bytes(old)
-            (self.bundle / name).write_bytes(new)
-            manifest_rows.append(f"{name}\t{hashlib.sha256(old).hexdigest()}\t{hashlib.sha256(new).hexdigest()}")
-        (self.plugin / "upgrade.tsv").write_text("\n".join(manifest_rows) + "\n")
-
-        self.preserved = {
-            **LIVE_FILES,
-            ".env": (
-                f"COMPOSE_FILE={':'.join(COMPOSE_FILES)}\n"
-                f"FLUXER_DATA_DIR='{self.project / 'data'}'\n"
-                "FLUXER_DOMAIN='chat.example.com'\n"
-                "FLUXER_NAS_IP='192.168.1.10'\n"
-                "POSTGRES_PASSWORD='private-test-database-key'\n"
-                "FLUXER_LIVEKIT_USE_EXTERNAL_IP=false\n"
-                "FLUXER_LIVEKIT_NODE_IP=203.0.113.1\n"
-            ).encode(),
-        }
-        for name, contents in self.preserved.items():
-            path = self.project / name
-            path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-            path.write_bytes(contents)
-            path.chmod(0o600)
-        for volume in DATA_VOLUMES:
-            (self.project / "data" / volume).mkdir(exist_ok=True)
-        (self.project / ".unraid-autostart").touch()
-        (self.project / "start.sh").write_text("#!/bin/bash\ndocker compose up -d\n")
-
-        fakebin = self.base / "bin"
-        fakebin.mkdir()
-        self.write_executable(fakebin / "docker", DOCKER)
-        self.write_executable(fakebin / "ip", "#!/bin/sh\necho '2: br0 inet 192.168.1.10/24 scope global br0'\n")
-        real_cp = shutil.which("cp")
-        self.assertIsNotNone(real_cp)
-        self.write_executable(
-            fakebin / "cp",
-            '''#!/usr/bin/env python3
-import os
-from pathlib import Path
-import sys
-import signal
-import subprocess
-destination = Path(sys.argv[-1])
-if os.environ.get('FAKE_BACKUP_FAIL') == '1' and destination.name == 'project':
-    sys.exit(1)
-cp = os.environ['REAL_CP']
-if os.environ.get('FAKE_BACKUP_KILL') == '1' and destination.parent.name.startswith('.backup-'):
-    subprocess.run([cp, *sys.argv[1:]], check=True)
-    os.closerange(3, 256)
-    os.kill(os.getppid(), signal.SIGKILL)
-    sys.exit(1)
-os.execv(cp, [cp, *sys.argv[1:]])
-''',
-        )
-        self.write_executable(
-            fakebin / "sync",
-            "#!/bin/sh\nprintf '%s\\n' \"$#\" >> \"$FAKE_SYNC_LOG\"\n",
-        )
-        real_df = shutil.which("df")
-        self.assertIsNotNone(real_df)
-        self.write_executable(
-            fakebin / "df",
-            f'''#!/bin/sh
-for path; do :; done
-case "$path" in
-  *"$FAKE_FREE_PATH"*)
-    if [ -n "$FAKE_FREE_KIB" ]; then
-      printf '%s\\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on'
-      printf 'test 999999999 1 %s 1%% /\\n' "$FAKE_FREE_KIB"
-      exit 0
-    fi ;;
-esac
-exec {real_df} "$@"
-''',
-        )
-        if shutil.which("flock") is None:
-            self.write_executable(
-                fakebin / "flock",
-                '''#!/usr/bin/env python3
-import fcntl
-import os
-import subprocess
-import sys
-
-args = sys.argv[1:]
-if args and args[0] == '-n':
-    args.pop(0)
-if args and args[0] == '-w':
-    del args[:2]
-target = args.pop(0)
-descriptor = int(target) if target.isdigit() else os.open(target, os.O_CREAT | os.O_RDWR, 0o600)
-try:
-    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-except BlockingIOError:
-    sys.exit(1)
-if args:
-    sys.exit(subprocess.run(args).returncode)
-''',
-            )
-        self.config_file = self.base / "config.json"
-        self.docker_log = self.base / "docker.log"
-        self.env = {
-            **os.environ,
-            "PATH": str(fakebin) + os.pathsep + os.environ["PATH"],
-            "FLUXER_PLUGIN_DIR": str(self.plugin),
-            "FLUXER_PROJECT_DIR": str(self.project),
-            "FLUXER_LOCK_FILE": str(self.base / "fluxer.lock"),
-            "FLUXER_STATE_DIR": str(self.base / "state"),
-            "FAKE_COMPOSE_FILES": ':'.join(COMPOSE_FILES),
-            "FAKE_COMPOSE_CONFIG": str(self.config_file),
-            "FAKE_DOCKER_LOG": str(self.docker_log),
-            "FAKE_SYNC_LOG": str(self.base / "sync.log"),
-            "FAKE_FREE_PATH": "/",
-            "FAKE_FREE_KIB": "",
-            "FLUXER_NOTIFY_SCRIPT": str(self.base / "notify"),
-            "REAL_CP": real_cp,
-        }
-        self.config_file.write_text(json.dumps(self.compose_config()))
-
-    @staticmethod
-    def write_executable(path, contents):
-        path.write_text(contents)
-        path.chmod(0o755)
-
-    @staticmethod
-    def versioned_contents(name, version):
-        if name == "UPSTREAM.json":
-            return (json.dumps({"release": version}) + "\n").encode()
-        return f"# {name} {version if name in REPLACED_FILES else 'unchanged'}\n".encode()
-
-    def compose_config(self):
-        return {
-            "name": "fluxer",
-            "services": {"api": {"image": "fluxer/mock", "environment": {}}},
-            "volumes": {
-                key: {
-                    "name": f"fluxer_{key}",
-                    "driver": "local",
-                    "driver_opts": {
-                        "type": "none", "o": "bind", "device": str(self.canonical / "data" / key),
-                    },
-                }
-                for key in DATA_VOLUMES
-            },
-            "networks": {"default": {"name": "fluxer_default"}},
-        }
-
-    def relocate_appdata(self, appdata, link=None):
-        """Move appdata to a new parent. With link, reach it through that symbolic link."""
-        appdata.parent.mkdir(parents=True, exist_ok=True)
-        (self.base / "appdata").rename(appdata)
-        old_data = os.fsencode(self.project / "data")
-        self.canonical = appdata / "fluxer"
-        if link is not None:
-            link.parent.mkdir(parents=True, exist_ok=True)
-            link.symlink_to(appdata)
-            appdata = link
-        self.project = appdata / "fluxer"
-        self.backups = self.project.with_name("fluxer-upgrades")
-        self.env["FLUXER_PROJECT_DIR"] = str(self.project)
-        env = self.project / ".env"
-        env.write_bytes(env.read_bytes().replace(old_data, os.fsencode(self.canonical / "data")))
-        self.preserved[".env"] = env.read_bytes()
-        config = self.compose_config()
-        config["services"]["api"]["volumes"] = [
-            {"type": "bind", "source": str(self.canonical / "data/traefik-acme"), "target": "/acme"},
-            {"type": "bind", "source": str(self.project / "Caddyfile"), "target": "/etc/caddy/Caddyfile"},
-        ]
-        self.config_file.write_text(json.dumps(config))
-
-    def set_target_file(self, name, contents):
-        self.target[name] = contents
-        (self.bundle / name).write_bytes(contents)
-        rows = [f"{SOURCE}\t{TARGET}"]
-        for managed in MANAGED_FILES:
-            old, new = self.original[managed], self.target[managed]
-            rows.append(f"{managed}\t{hashlib.sha256(old).hexdigest()}\t{hashlib.sha256(new).hexdigest()}")
-        (self.plugin / "upgrade.tsv").write_text("\n".join(rows) + "\n")
-
-    def recover_manually(self):
-        """Follow the manual recovery guide: restore the backup copy and remove the marker."""
-        backup = self.backup()
-        self.project.rename(self.project.with_name("fluxer-failed"))
-        shutil.copytree(backup, self.project, symlinks=True)
-        (self.backups / "pending").unlink()
-
-    def sync_calls(self):
-        path = Path(self.env["FAKE_SYNC_LOG"])
-        return path.read_text().split() if path.exists() else []
-
-    def call(self, *args):
-        result = subprocess.run(
-            ["bash", str(self.controller), *args],
-            env=self.env, text=True, capture_output=True, timeout=30,
-        )
-        for secret in ("private-test-dns-token", "private-test-tunnel-token", "private-test-database-key"):
-            self.assertNotIn(secret, result.stdout + result.stderr)
-        return result
-
-    def info(self):
-        status = self.call("upgrade_info")
-        self.assertEqual(status.returncode, 0, status.stderr)
-        return json.loads(status.stdout)
-
-    def docker_commands(self):
-        if not self.docker_log.exists():
-            return []
-        return [json.loads(line) for line in self.docker_log.read_text().splitlines()]
-
-    def upgrade_commands(self):
-        steps = {"config", "pull", "stop", "up"}
-        return [argument for command in self.docker_commands() for argument in command if argument in steps]
-
-    def assert_files(self, directory, expected):
-        for name, contents in expected.items():
-            self.assertEqual((directory / name).read_bytes(), contents, f"{directory.name}/{name}")
-
-    def backup(self):
-        projects = list(self.backups.glob("backup-*/project"))
-        self.assertEqual(len(projects), 1, projects)
-        return projects[0]
+# Lets this module run alone by path, as in python3 -m unittest tests/test_unraid_upgrade.py.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fixtures import LIVE_FILES, REPLACED_FILES, SOURCE, TARGET, UnraidUpgradeFixture  # noqa: E402
 
 
 class UnraidUpgradeTests(UnraidUpgradeFixture, unittest.TestCase):
@@ -722,6 +400,85 @@ class UnraidUpgradeTests(UnraidUpgradeFixture, unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("changes the Compose layout", result.stderr)
         self.assertNotIn("stop", self.upgrade_commands())
+
+    def assert_original_release_can_start(self):
+        """The upgrade stopped before it changed the project, so Start resumes the original release."""
+        self.assertFalse((self.backups / "pending").exists())
+        status = self.info()
+        self.assertEqual(status["state"], "failed")
+        self.assertNotEqual(status["phase"], "recovery")
+        start = self.call("start")
+        self.assertEqual(start.returncode, 0, start.stderr)
+
+    def test_settings_changed_during_the_download_stop_the_upgrade(self):
+        # The backup must hold the settings that the checks approved.
+        self.env["FAKE_PULL_TOUCH_ENV"] = "1"
+        result = self.call("upgrade", TARGET)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("The instance settings changed during preflight. Retry the upgrade.", result.stderr)
+        self.assertIn("pull", self.upgrade_commands())
+        self.assertNotIn("stop", self.upgrade_commands())
+        self.assertNotIn("up", self.upgrade_commands())
+        self.assertEqual(list(self.backups.glob("*backup-*")), [])
+        self.assert_files(self.project, {**self.original, **LIVE_FILES})
+        self.assert_original_release_can_start()
+
+    def test_upgrade_asks_to_apply_saved_cloudflare_tokens_first(self):
+        # The proxy containers must use the saved tokens before the backup records them.
+        marker = self.project / ".cloudflare-tokens-changed"
+        marker.touch()
+        result = self.call("upgrade", TARGET)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Select Start Fluxer to apply the saved Cloudflare tokens before you upgrade.", result.stderr)
+        self.assertEqual(self.upgrade_commands(), [])
+        self.assertTrue(marker.exists())
+        self.assert_files(self.project, {**self.original, **self.preserved})
+
+        self.assert_original_release_can_start()
+        self.assertFalse(marker.exists())
+        result = self.call("upgrade", TARGET)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_incomplete_or_duplicate_manifest_rows_disable_the_upgrade(self):
+        rows = self.manifest_rows()
+        for name, broken in (("missing row", rows[:-1]), ("duplicate row", [*rows[:-1], rows[1]])):
+            with self.subTest(manifest=name):
+                self.write_manifest(broken)
+                status = self.info()
+                self.assertFalse(status["available"])
+                self.assertEqual(status["state"], "unavailable")
+                self.assertIn("There is no supported automatic upgrade for this project.", status["message"])
+                result = self.call("upgrade", TARGET)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("The plugin does not have a valid upgrade manifest.", result.stderr)
+        self.assertEqual(self.upgrade_commands(), [])
+        self.assert_files(self.project, {**self.original, **self.preserved})
+        self.write_manifest()
+        self.assertTrue(self.info()["available"])
+
+    def test_power_loss_while_the_new_release_starts_requires_recovery(self):
+        self.env["FAKE_KILL_AT_UP"] = "1"
+        result = self.call("upgrade", TARGET)
+        self.assertEqual(result.returncode, -9)
+        del self.env["FAKE_KILL_AT_UP"]
+        self.assertEqual(json.loads((self.backups / "pending").read_text())["operation"], "upgrade")
+        self.assert_files(self.backup(), {**self.original, **self.preserved})
+        self.assertEqual((self.project / "docker-compose.yml").read_bytes(), self.target["docker-compose.yml"])
+        self.assertEqual((self.project / "UPSTREAM.json").read_bytes(), self.original["UPSTREAM.json"])
+        status = self.info()
+        self.assertEqual((status["state"], status["phase"]), ("interrupted", "recovery"))
+        self.assertFalse(status["available"])
+        self.assertIn("follow the recovery guide", status["message"])
+
+        start = self.call("start")
+        self.assertNotEqual(start.returncode, 0)
+        self.assertIn("An upgrade needs recovery.", start.stderr)
+        self.assertNotEqual(self.call("autostart").returncode, 0)
+        self.assertEqual(self.upgrade_commands().count("up"), 1)
+
+        self.recover_manually()
+        start = self.call("start")
+        self.assertEqual(start.returncode, 0, start.stderr)
 
 
 if __name__ == "__main__":

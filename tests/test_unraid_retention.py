@@ -3,10 +3,14 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 import time
 import unittest
 
-from test_unraid_upgrade import REPLACED_FILES, SOURCE, TARGET, UnraidUpgradeFixture
+# Lets this module run alone by path, as in python3 -m unittest tests/test_unraid_retention.py.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fixtures import REPLACED_FILES, SOURCE, TARGET, UnraidUpgradeFixture  # noqa: E402
 
 
 class UnraidRetentionTests(UnraidUpgradeFixture, unittest.TestCase):
@@ -189,3 +193,35 @@ class UnraidRetentionTests(UnraidUpgradeFixture, unittest.TestCase):
         self.assertEqual(sent[0][sent[0].index("-s") + 1], "Fluxer backup cleanup failed")
         self.assertEqual(sent[0][sent[0].index("-i") + 1], "alert")
         self.assertTrue(marked.is_dir())
+
+    def test_cleanup_finishes_a_removal_that_an_earlier_run_started(self):
+        # A removal moves the backup into .retention-delete-* first. A power loss can leave that folder behind.
+        marked = self.marked_backup()
+        self.success("retention_set", "30")
+
+        def detached(name, created_at):
+            folder = self.backups / name
+            (folder / "backup/project").mkdir(parents=True)
+            (folder / "backup/project/messages.test").write_bytes(b"expired backup data")
+            folder.chmod(0o700)
+            (folder / "backup").chmod(0o700)
+            selection = folder / ".selection.json"
+            selection.write_text(json.dumps({"schema": 1, "id": "backup-Old123", "created_at": created_at}))
+            selection.chmod(0o600)
+            return folder
+
+        expired = detached(".retention-delete-Exp123", int(time.time()) - 400 * 86400)
+        recent = detached(".retention-delete-New123", int(time.time()))
+        self.success("retention_cleanup")
+        self.assertFalse(expired.exists())
+        self.assertEqual((recent / "backup/project/messages.test").read_bytes(), b"expired backup data")
+        self.assertTrue(marked.is_dir(), "Keep the newest backup")
+
+    def test_mount_check_fails_where_it_cannot_read_the_mounts(self):
+        # Only Linux lists mounts in /proc. Elsewhere the check must not report a folder as safe to delete.
+        script = 'source "$1"; retention_unmounted "$2" || exit 1; OSTYPE=darwin24; retention_unmounted "$2" || exit 2'
+        result = subprocess.run(
+            ["bash", "-c", script, "bash", str(self.plugin / "scripts/retention.sh"), str(self.project)],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)

@@ -273,6 +273,7 @@ case "$action" in
       # Docker restarts containers that ran at a power loss. Stop them under the lock.
       action=autostart_recovery
     else
+      # Stop removes this marker, so a user stop is kept. Stop can also run during the wait, so check again.
       [[ -f "$project_dir/.unraid-autostart" && -f "$project_dir/.env" ]] || exit 0
       for (( attempt=0; attempt<40; attempt++ )); do
         [[ -f "$project_dir/.unraid-autostart" ]] || exit 0

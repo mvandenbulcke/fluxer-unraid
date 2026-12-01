@@ -251,7 +251,7 @@ def release_notes(source: Path, version: str, since: str | None = None) -> str:
     return "\n".join(f"### {heading}\n\n{sections[heading]}\n" for heading in selected if sections[heading])
 
 
-def build_manifest(repository: str, version: str, archive_name: str, digest: str, changes: str | None = None) -> bytes:
+def build_manifest(repository: str, version: str, archive_name: str, digest: str, changes: str) -> bytes:
     repository_url = f"https://github.com/{repository}"
     cache_path = f"/boot/config/plugins/fluxer/{archive_name}"
     plugin_path = f"/{PLUGIN_PREFIX}"
@@ -267,12 +267,7 @@ def build_manifest(repository: str, version: str, archive_name: str, digest: str
         "project": repository_url,
         "icon": "comments",
     })
-    ET.SubElement(manifest, "CHANGES").text = changes if changes is not None else (
-        f"### {version}\n"
-        "- Unofficial Fluxer installer for Unraid 7.\n"
-        "- Install the deployment files and a Settings page.\n"
-        "- Keep existing containers and application data during plugin removal.\n"
-    )
+    ET.SubElement(manifest, "CHANGES").text = changes
     preflight = ET.SubElement(manifest, "FILE", {"Run": "/bin/bash"})
     ET.SubElement(preflight, "INLINE").text = """
 set -euo pipefail

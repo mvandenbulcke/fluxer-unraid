@@ -1,5 +1,10 @@
 #!/bin/bash
-# fluxerctl sources this library after it sets the shared settings.
+# fluxerctl sources this library after it sets the shared settings. It sources upgrade.sh first,
+# because restore.sh, retention.sh and auto-upgrade.sh use upgrade_dir when they load.
+# From fluxerctl: project_dir, plugin_dir, lock_file, fail (which also sets upgrade_failure),
+# notify_failure, env_value, check_runtime, check_project_ownership, project_real_path,
+# project_privacy_error and managed_ingress_known.
+# Unraid runs only the Linux branch of each $OSTYPE check. The other branches are untested.
 # shellcheck disable=SC2154
 
 upgrade_dir="$project_dir-upgrades"
@@ -186,6 +191,7 @@ upgrade_info() {
   locked=false
   if [[ -e "$lock_file" ]] && ! flock -n "$lock_file" true; then locked=true; fi
   if [[ "$locked" == false && "$state" == running ]]; then
+    # The upgrade can finish between the status read and the lock check. Read the final status.
     previous=$(upgrade_previous_status)
     state=$(jq -r '.state // ""' <<< "$previous")
     message=$(jq -r '.message // ""' <<< "$previous")
@@ -393,7 +399,7 @@ cleanup_upgrade() {
     if [[ -n "${upgrade_target:-}" && "${upgrade_target:-}" == "$upgrade_expected" ]]; then
       auto_upgrade_record_attempt "$upgrade_target"
     fi
-    if [[ "$action" == auto_upgrade_run ]]; then
+    if [[ "$upgrade_scheduled" == true ]]; then
       notify_failure 'Fluxer scheduled upgrade failed' "$upgrade_failure"
     fi
   fi
@@ -449,10 +455,13 @@ install_upgrade_file() {
   fi
 }
 
+# Usage: run_upgrade RELEASE [REQUEST_ID [scheduled]]
 run_upgrade() {
   local expected=$1 index path error running env_digest backup_final marker
   local candidate_args=(--project-directory "$project_dir" --env-file "$project_dir/.env")
   upgrade_request_id=${2:-}
+  upgrade_scheduled=false
+  if [[ "${3:-}" == scheduled ]]; then upgrade_scheduled=true; fi
   [[ "$expected" =~ ^[0-9]{4}\.[0-9]{4}\.[0-9]{6}$ ]] || fail 'Select a valid bundled Fluxer release.'
   [[ -z "$upgrade_request_id" || "$upgrade_request_id" =~ ^[0-9a-f]{32}$ ]] || fail 'The upgrade request ID is invalid.'
   command -v jq >/dev/null || fail 'The upgrade requires jq.'
@@ -515,6 +524,8 @@ run_upgrade() {
     upgrade_fail 'The bundled Compose configuration failed validation with the saved settings.'
   check_local_upgrade_storage "$upgrade_stage/current.json"
   check_local_upgrade_storage "$upgrade_stage/candidate.json"
+  # The release can change images and settings, but not services, volumes, networks, mounts or ports.
+  # The backup and recovery steps rely on the same layout before and after the upgrade.
   if ! jq -es 'def layout: {name, services: (.services | keys), volumes, networks,
     mounts: (.services | map_values({volumes, ports}))}; (.[0] | layout) == (.[1] | layout)' \
     "$upgrade_stage/current.json" "$upgrade_stage/candidate.json" >/dev/null 2>&1; then
@@ -530,7 +541,7 @@ run_upgrade() {
   error=$(upgrade_file_error)
   [[ -z "$error" ]] || upgrade_fail "$error"
   upgrade_hash_matches "$project_dir/.env" "$env_digest" || upgrade_fail 'The instance settings changed during preflight. Retry the upgrade.'
-  if [[ "$action" == auto_upgrade_run ]] && ! auto_upgrade_stack_running; then
+  if [[ "$upgrade_scheduled" == true ]] && ! auto_upgrade_stack_running; then
     upgrade_fail 'The project stopped while the scheduled upgrade downloaded images.'
   fi
   check_copy_space "$project_dir" 'The local backup'
@@ -546,6 +557,7 @@ run_upgrade() {
   write_upgrade_status running backing_up 'Copying the stopped project and its data.'
   cp -a -- "$project_dir" "$upgrade_backup_dir/project" >/dev/null 2>&1 ||
     upgrade_fail 'Cannot copy the full project. Check available space before you retry.'
+  # The complete copy moves from .backup-XXXXXX to backup-XXXXXX. Restore and retention list only backup-*.
   backup_final="$upgrade_dir/${upgrade_backup_dir##*/.}"
   if ! retention_record_backup "$upgrade_backup_dir" "${backup_final##*/}"; then
     rm -f -- "$upgrade_backup_dir/$retention_marker"
