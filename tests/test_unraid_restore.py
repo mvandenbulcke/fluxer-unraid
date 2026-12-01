@@ -1,7 +1,9 @@
 from datetime import datetime, timezone
+import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import unittest
@@ -27,10 +29,13 @@ import sys
 
 args = sys.argv[1:]
 online = Path(os.environ['FAKE_PROJECT_ONLINE'])
+log_path = Path(os.environ['FAKE_DOCKER_LOG'])
 running_check = args and args[0] == 'ps' and '-a' not in args
 stop = args and 'stop' in args
 start = args and 'up' in args
-if stop:
+stop_fails = stop and os.environ.get('FAKE_STOP_FAIL_AFTER_UP') == '1' and log_path.exists() and any(
+    '"up"' in line for line in log_path.read_text().splitlines())
+if stop and not stop_fails:
     online.unlink(missing_ok=True)
 if start:
     online.touch()
@@ -54,6 +59,8 @@ if running_check or (stop and args[0] == 'stop') or (
     if stop and os.environ.get('FAKE_KILL_AT_STOP') == '1':
         os.closerange(3, 256)
         os.kill(os.getppid(), signal.SIGKILL)
+        sys.exit(1)
+    if stop_fails:
         sys.exit(1)
     if stop:
         sys.exit(0)
@@ -108,6 +115,10 @@ class UnraidRestoreTests(UnraidUpgradeFixture, unittest.TestCase):
         self.assertIsNotNone(real_mv)
         self.env["REAL_MV"] = real_mv
         self.write_executable(mock.with_name("mv"), RESTORE_MV)
+        self.write_executable(
+            mock.with_name("mountpoint"),
+            '#!/bin/sh\nfor path; do :; done\n[ -n "$FAKE_MOUNTPOINT" ] && [ "$path" = "$FAKE_MOUNTPOINT" ]\n',
+        )
         online = self.base / "online"
         online.touch()
         self.env["FAKE_PROJECT_ONLINE"] = str(online)
@@ -148,6 +159,20 @@ class UnraidRestoreTests(UnraidUpgradeFixture, unittest.TestCase):
 
     def restore(self, backup_id=OLDER):
         return self.call("restore", backup_id, REQUEST_ID)
+
+    def marker(self):
+        return json.loads((self.backups / "pending").read_text())
+
+    def preserved_projects(self):
+        return {Path(project["path"]): project for project in self.restore_info()["preserved_projects"]}
+
+    def use_nas_address(self, address):
+        """Give the live project and the NAS a new LAN address. Returns the previous address."""
+        env = self.project / ".env"
+        previous = re.search(rb"^FLUXER_NAS_IP='([^']+)'$", env.read_bytes(), re.M).group(1)
+        env.write_bytes(env.read_bytes().replace(previous, address.encode()))
+        self.write_executable(self.base / "bin" / "ip", f"#!/bin/sh\necho '2: br0 inet {address}/24 scope global br0'\n")
+        return previous.decode()
 
     def test_list_legacy_backups_newest_first_with_release_and_time(self):
         self.install_fixture(SOURCE, b"old messages")
@@ -278,9 +303,11 @@ class UnraidRestoreTests(UnraidUpgradeFixture, unittest.TestCase):
 
         self.assertNotEqual(self.restore().returncode, 0)
         self.assertEqual(self.upgrade_commands()[-4:], ["stop", "config", "up", "stop"])
+        self.assertFalse(Path(self.env["FAKE_PROJECT_ONLINE"]).exists())
         self.assertEqual(self.files_under(old_backup), old_files)
         state = self.restore_info()
         self.assertEqual(state["phase"], "recovery")
+        self.assertNotIn("may still run", state["message"])
         self.assertEqual(self.files_under(Path(state["preserved"])), current_files)
         self.assertTrue((self.backups / "pending").exists())
         self.assertNotEqual(self.call("start").returncode, 0)
@@ -341,6 +368,10 @@ class UnraidRestoreTests(UnraidUpgradeFixture, unittest.TestCase):
         self.assertEqual(self.files_under(old_backup), old_files)
         self.assertEqual(self.files_under(preserved), current_files)
         self.assertFalse((self.backups / "pending").exists())
+        projects = self.preserved_projects()
+        self.assertEqual(list(projects), [preserved])
+        self.assertEqual(projects[preserved]["origin"], "restore")
+        self.assertEqual(projects[preserved]["restore_id"], OLDER)
 
     def test_kill_while_stopping_containers_allows_start_of_original_project(self):
         old_backup = self.active_and_old_backup()
@@ -407,6 +438,231 @@ class UnraidRestoreTests(UnraidUpgradeFixture, unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.files_under(self.project), old_files)
         self.assertFalse((self.backups / "pending").exists())
+
+
+    def test_retry_after_health_failure_lists_every_preserved_project_with_its_origin(self):
+        old_backup = self.active_and_old_backup()
+        old_files = self.files_under(old_backup)
+        current_files = self.files_under(self.project)
+        self.env["FAKE_HEALTH_FAIL"] = "1"
+        self.assertNotEqual(self.restore().returncode, 0)
+        self.assertEqual(self.marker(), {"operation": "restore", "request_id": REQUEST_ID, "selected_id": OLDER})
+        first = Path(self.restore_info()["preserved"])
+        projects = self.preserved_projects()
+        self.assertEqual(list(projects), [first])
+        self.assertEqual(projects[first]["origin"], "restore")
+
+        upgrade = self.info()
+        self.assertEqual(upgrade["phase"], "recovery")
+        self.assertFalse(upgrade["available"])
+        self.assertEqual(upgrade["message"], "A restore needs recovery. See Restore from backup.")
+        start = self.call("start")
+        self.assertNotEqual(start.returncode, 0)
+        self.assertIn("A restore needs recovery.", start.stderr)
+
+        del self.env["FAKE_HEALTH_FAIL"]
+        retry = self.restore()
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertFalse((self.backups / "pending").exists())
+        projects = self.preserved_projects()
+        self.assertEqual(len(projects), 2)
+        self.assertEqual(projects[first]["origin"], "restore")
+        self.assertEqual(projects[first]["restore_id"], OLDER)
+        self.assertEqual(self.files_under(first), current_files, "The newest data stays listed as in use before the restore")
+        second = next(path for path in projects if path != first)
+        self.assertEqual(projects[second]["origin"], "failed_restore")
+        self.assertEqual(projects[second]["replaced_id"], OLDER)
+        self.assertEqual(projects[second]["restore_id"], OLDER)
+        self.assertEqual(self.files_under(second), old_files)
+        self.assertEqual(self.restore_info()["state"], "completed")
+
+    def test_completed_restore_is_not_reported_as_finishing_during_another_operation(self):
+        self.active_and_old_backup()
+        self.assertEqual(self.restore().returncode, 0)
+        pending = self.backups / "pending"
+        with open(self.env["FLUXER_LOCK_FILE"], "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            pending.write_text(json.dumps({"operation": "upgrade", "request_id": None, "selected_id": None}))
+            self.assertEqual(self.restore_info()["state"], "completed")
+            self.assertEqual(self.info()["phase"], "recovery")
+            pending.write_text(json.dumps({"operation": "restore", "request_id": REQUEST_ID, "selected_id": OLDER}))
+            state = self.restore_info()
+            self.assertEqual((state["state"], state["phase"]), ("running", "finishing"))
+            self.assertEqual(self.info()["message"], "A restore is in progress. See Restore from backup.")
+        pending.unlink()
+
+    def test_restore_during_upgrade_recovery_returns_the_marker_when_the_project_did_not_change(self):
+        self.install_fixture(SOURCE, b"two old messages")
+        self.env["FAKE_HEALTH_FAIL"] = "1"
+        self.assertNotEqual(self.call("upgrade", TARGET).returncode, 0)
+        del self.env["FAKE_HEALTH_FAIL"]
+        upgrade_marker = self.marker()
+        self.assertEqual(upgrade_marker["operation"], "upgrade")
+        backup_id = self.backup().parent.name
+        failed_files = self.files_under(self.project)
+        stale_copy = self.backups / ".backup-Old123"
+        stale_copy.mkdir(mode=0o700)
+
+        Path(self.env["FAKE_PROJECT_ONLINE"]).touch()
+        self.env["FAKE_KILL_AT_STOP"] = "1"
+        self.assertEqual(self.restore(backup_id).returncode, -9)
+        del self.env["FAKE_KILL_AT_STOP"]
+        self.assertEqual(self.marker(), upgrade_marker)
+        state = self.restore_info()
+        self.assertEqual(state["state"], "failed")
+        self.assertIsNone(state["phase"])
+        self.assertEqual(state["message"], "The restore was interrupted before it changed the project. Retry the restore.")
+        self.assertTrue(stale_copy.is_dir(), "Keep partial copies while recovery is pending")
+
+        self.env["FAKE_RENAME_FAULT"] = "failed_staged_move"
+        self.assertNotEqual(self.restore(backup_id).returncode, 0)
+        del self.env["FAKE_RENAME_FAULT"]
+        self.assertEqual(self.marker(), upgrade_marker)
+        self.assertEqual(self.files_under(self.project), failed_files)
+        self.assertEqual(list(self.backups.glob("displaced-*")), [])
+        self.assertEqual(self.info()["phase"], "recovery")
+        self.assertNotIn("A restore", self.info()["message"])
+
+        result = self.restore(backup_id)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        projects = list(self.preserved_projects().values())
+        self.assertEqual([project["origin"] for project in projects], ["failed_upgrade"])
+        self.assertEqual(self.files_under(Path(projects[0]["path"])), failed_files)
+
+    def test_retry_that_fails_before_the_swap_keeps_restore_recovery(self):
+        self.active_and_old_backup()
+        self.env["FAKE_HEALTH_FAIL"] = "1"
+        self.assertNotEqual(self.restore().returncode, 0)
+        del self.env["FAKE_HEALTH_FAIL"]
+        self.env["FAKE_PULL_FAIL"] = "1"
+        self.assertNotEqual(self.restore().returncode, 0)
+        state = self.restore_info()
+        self.assertEqual(state["phase"], "recovery")
+        self.assertIn("Cannot download the images for the selected backup.", state["message"])
+        self.assertIn("The project still needs recovery.", state["message"])
+        self.assertEqual(len(self.preserved_projects()), 1)
+        self.assertEqual(self.marker()["operation"], "restore")
+
+    def test_containers_left_running_after_a_health_failure_are_reported(self):
+        self.active_and_old_backup()
+        self.env["FAKE_HEALTH_FAIL"] = "1"
+        self.env["FAKE_STOP_FAIL_AFTER_UP"] = "1"
+        self.assertNotEqual(self.restore().returncode, 0)
+        self.assertTrue(Path(self.env["FAKE_PROJECT_ONLINE"]).exists())
+        state = self.restore_info()
+        self.assertEqual(state["phase"], "recovery")
+        self.assertIn("Some Fluxer containers may still run. Stop them in the Docker tab.", state["message"])
+
+    def test_backup_from_another_nas_address_is_listed_as_unavailable_and_refused(self):
+        old_backup = self.active_and_old_backup()
+        previous = self.use_nas_address("192.168.1.20")
+        current_files = self.files_under(self.project)
+        reason = (f"This backup uses the LAN address {previous}. This NAS does not have that address. "
+                  "Use the manual restore guide.")
+        state = self.restore_info()
+        self.assertEqual(state["backups"][0]["available"], False)
+        self.assertEqual(state["backups"][0]["reason"], reason)
+        self.assertFalse(state["available"])
+        self.assertEqual(state["state"], "unavailable")
+
+        self.make_backup(NEWER, NEW_TIME)
+        state = self.restore_info()
+        entries = {entry["id"]: entry for entry in state["backups"]}
+        self.assertTrue(entries[NEWER]["available"])
+        self.assertIsNone(entries[NEWER]["reason"])
+        self.assertFalse(entries[OLDER]["available"])
+        self.assertTrue(state["available"])
+        self.assertEqual(state["state"], "ready")
+
+        result = self.restore(OLDER)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(reason, result.stderr)
+        self.assertEqual(self.upgrade_commands(), [])
+        state = self.restore_info()
+        self.assertEqual(state["state"], "failed")
+        self.assertEqual(state["message"], reason)
+        self.assertEqual(self.files_under(self.project), current_files)
+        self.assertTrue(old_backup.is_dir())
+        self.assertFalse((self.backups / "pending").exists())
+
+    def test_check_failure_reason_is_saved_in_the_restore_status(self):
+        self.active_and_old_backup()
+        self.env["FAKE_PROJECT_OWNER"] = str(self.base / "unrelated-project")
+        result = self.restore()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("stop", self.upgrade_commands())
+        state = self.restore_info()
+        self.assertEqual(state["state"], "failed")
+        self.assertIn("Another Fluxer Compose project exists.", state["message"])
+
+    def test_restore_refuses_a_mounted_project_folder_before_stopping(self):
+        old_backup = self.active_and_old_backup()
+        current_files = self.files_under(self.project)
+        self.assertEqual(json.loads(self.call("auto_upgrade_set", "on").stdout)["enabled"], True)
+        self.env["FAKE_MOUNTPOINT"] = str(self.project)
+        message = "The project or backup folder is a separate file system, such as a ZFS dataset."
+        state = self.restore_info()
+        self.assertEqual(state["state"], "unavailable")
+        self.assertFalse(state["available"])
+        self.assertIn(message, state["message"])
+
+        result = self.restore()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(message, result.stderr)
+        self.assertEqual(self.upgrade_commands(), [])
+        self.assertTrue(json.loads(self.call("auto_upgrade_info").stdout)["enabled"])
+        self.assertFalse((self.backups / "pending").exists())
+        self.assertEqual(self.files_under(self.project), current_files)
+        self.assertTrue(old_backup.is_dir())
+
+    def test_restore_refuses_a_backup_folder_dataset_on_the_pool_behind_a_user_share(self):
+        mount = self.base / "mnt"
+        self.relocate_appdata(mount / "user" / "appdata")
+        self.active_and_old_backup()
+        pool = mount / "cache" / "appdata" / "fluxer-upgrades"
+        pool.mkdir(parents=True)
+        self.env["FLUXER_MOUNT_ROOT"] = str(mount)
+        self.env["FAKE_MOUNTPOINT"] = str(pool)
+        result = self.restore()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("separate file system", result.stderr)
+        self.assertNotIn("stop", self.upgrade_commands())
+
+        del self.env["FAKE_MOUNTPOINT"]
+        result = self.restore()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_unsafe_backup_folder_permissions_are_reported(self):
+        self.active_and_old_backup()
+        self.backups.chmod(0o755)
+        state = self.restore_info()
+        self.assertEqual(state["state"], "unavailable")
+        self.assertFalse(state["available"])
+        self.assertEqual(state["backups"], [])
+        self.assertIn(f"The backup folder {self.backups} must belong to root and use mode 700.", state["message"])
+
+    def test_next_restore_removes_stale_copies_but_keeps_preserved_projects(self):
+        old_backup = self.active_and_old_backup()
+        stale = self.backups / ".restore-stage-AbC123"
+        (stale / "project").mkdir(parents=True)
+        stale.chmod(0o700)
+        empty = self.backups / "displaced-Emp123"
+        empty.mkdir(mode=0o700)
+        (empty / ".fluxer-preserved.json").write_text("{}")
+        kept = self.backups / "displaced-Kep123"
+        (kept / "project").mkdir(parents=True)
+        kept.chmod(0o700)
+        (kept / "project/messages.test").write_bytes(b"data from an older restore")
+
+        result = self.restore()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(stale.exists())
+        self.assertFalse(empty.exists())
+        self.assertEqual((kept / "project/messages.test").read_bytes(), b"data from an older restore")
+        projects = self.preserved_projects()
+        self.assertEqual(projects[kept / "project"]["origin"], "unknown")
+        self.assertEqual(len(projects), 2)
+        self.assertTrue(old_backup.is_dir())
 
 
 if __name__ == "__main__":

@@ -13,7 +13,8 @@ lock_file=${FLUXER_LOCK_FILE:-/var/lock/fluxer-unraid.lock}
 action=${1:-status}
 shift || true
 
-fail() { printf '%s\n' "$*" >&2; exit 1; }
+# The upgrade and restore cleanup saves this reason in the status that Settings shows.
+fail() { upgrade_failure=$*; printf '%s\n' "$*" >&2; exit 1; }
 notify_failure() {
   local notify=${FLUXER_NOTIFY_SCRIPT:-/usr/local/emhttp/webGui/scripts/notify}
   [[ -f "$notify" && -x "$notify" ]] || return 0
@@ -179,7 +180,10 @@ esac
 mkdir -p -- "$(dirname -- "$lock_file")"
 exec 9>"$lock_file"
 if ! flock -n 9; then
-  case "$action" in retention_cleanup|auto_upgrade_run) exit 0 ;; esac
+  case "$action" in
+    retention_cleanup) retention_log 'Skipped. Another Fluxer operation is in progress.'; exit 0 ;;
+    auto_upgrade_run) exit 0 ;;
+  esac
   fail 'Another Fluxer operation is in progress.'
 fi
 

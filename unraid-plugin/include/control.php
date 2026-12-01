@@ -104,6 +104,11 @@ function backupId(mixed $value): ?string
     return is_string($value) && preg_match('/\Abackup-[A-Za-z0-9]{6}\z/', $value) ? $value : null;
 }
 
+function isoTime(mixed $value): bool
+{
+    return is_string($value) && preg_match('/\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\z/', $value) === 1;
+}
+
 function operationInfo(string $action): array
 {
     [$code, $text] = helper([$action . '_info']);
@@ -132,6 +137,7 @@ function operationInfo(string $action): array
     }
 
     $backups = [];
+    $usable = false;
     foreach (is_array($info['backups'] ?? null) ? $info['backups'] : [] as $backup) {
         if (!is_array($backup)) {
             continue;
@@ -139,13 +145,36 @@ function operationInfo(string $action): array
         $id = backupId($backup['id'] ?? null);
         $release = releaseValue($backup['release'] ?? null);
         $time = $backup['created_at'] ?? null;
-        if ($id !== null && $release !== null && is_string($time) && preg_match('/\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\z/', $time)) {
-            $backups[] = ['id' => $id, 'release' => $release, 'created_at' => $time];
+        if ($id !== null && $release !== null && isoTime($time)) {
+            $available = ($backup['available'] ?? false) === true;
+            $reason = is_string($backup['reason'] ?? null) ? $backup['reason'] : null;
+            $backups[] = ['id' => $id, 'release' => $release, 'created_at' => $time, 'available' => $available, 'reason' => $reason];
+            $usable = $usable || $available;
+        }
+    }
+    $preserved = [];
+    $origins = ['restore', 'failed_restore', 'failed_upgrade', 'recovery', 'unknown'];
+    foreach (is_array($info['preserved_projects'] ?? null) ? $info['preserved_projects'] : [] as $project) {
+        if (!is_array($project)) {
+            continue;
+        }
+        $path = $project['path'] ?? null;
+        $origin = $project['origin'] ?? null;
+        $time = $project['created_at'] ?? null;
+        if (is_string($path) && preg_match('#/displaced-[A-Za-z0-9]{6}/project\z#', $path) && in_array($origin, $origins, true) && isoTime($time)) {
+            $preserved[] = [
+                'path' => $path,
+                'origin' => $origin,
+                'restore_id' => backupId($project['restore_id'] ?? null),
+                'replaced_id' => backupId($project['replaced_id'] ?? null),
+                'created_at' => $time,
+            ];
         }
     }
     $status['backups'] = $backups;
-    $status['available'] = $status['available'] && $backups !== [];
+    $status['available'] = $status['available'] && $usable;
     $status['preserved'] = is_string($info['preserved'] ?? null) ? $info['preserved'] : null;
+    $status['preserved_projects'] = $preserved;
     return $status;
 }
 
@@ -438,8 +467,12 @@ if ($action === 'restore') {
     }
     requireReady(prerequisites());
     $restore = operationInfo('restore');
-    if (!in_array($id, array_column($restore['backups'], 'id'), true)) {
+    $selected = array_values(array_filter($restore['backups'], fn (array $backup): bool => $backup['id'] === $id));
+    if ($selected === []) {
         reply(['ok' => false, 'message' => 'The selected backup is unavailable. Refresh the status and select a backup.'], 409);
+    }
+    if (!$selected[0]['available']) {
+        reply(['ok' => false, 'message' => $selected[0]['reason'] ?? 'The selected backup is unavailable.'], 409);
     }
     if (!$restore['available'] || $restore['state'] === 'running') {
         $message = $restore['message'] ?: 'The controller cannot read the restore status.';

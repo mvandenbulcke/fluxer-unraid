@@ -12,11 +12,36 @@ upgrade_compose_files=(
 # Seconds to wait for health checks after an upgrade or restore, and for each container to stop.
 upgrade_wait_timeout=600
 upgrade_stop_timeout=60
+upgrade_containers_warning='Some Fluxer containers may still run. Stop them in the Docker tab.'
 upgrade_mount_root=${FLUXER_MOUNT_ROOT:-/mnt}
 
 upgrade_pending() { [[ -e "$upgrade_pending_file" || -L "$upgrade_pending_file" ]]; }
+# The recovery marker names the operation that last changed the project. Older versions left it empty.
+upgrade_pending_record() {
+  if upgrade_dir_is_private && [[ -f "$upgrade_pending_file" && ! -L "$upgrade_pending_file" ]]; then
+    jq -ce 'select(type == "object")' "$upgrade_pending_file" 2>/dev/null && return 0
+  fi
+  printf '{}'
+}
+upgrade_pending_owner() { upgrade_pending_record | jq -r '.operation | select(. == "upgrade" or . == "restore")' 2>/dev/null || true; }
+pending_marker_record() {
+  jq -nc --arg operation "$1" --arg request_id "$2" --arg selected_id "${3:-}" '
+    {operation: $operation, request_id: ($request_id | select(length > 0) // null),
+     selected_id: ($selected_id | select(length > 0) // null)}'
+}
+replace_pending_marker() {
+  local temporary
+  temporary=$(mktemp "$upgrade_dir/.pending-XXXXXX") || return 1
+  if ! printf '%s\n' "$1" > "$temporary" || ! mv -f -- "$temporary" "$upgrade_pending_file"; then
+    rm -f -- "$temporary"
+    return 1
+  fi
+}
 check_upgrade_pending() {
   if upgrade_pending; then
+    if [[ $(upgrade_pending_owner) == restore ]]; then
+      fail 'A restore needs recovery. See Restore from backup before you start Fluxer.'
+    fi
     fail 'An upgrade needs recovery. See the upgrade status before you start Fluxer.'
   fi
 }
@@ -132,7 +157,7 @@ upgrade_previous_status() {
 }
 
 upgrade_info() {
-  local installed target previous state message available phase locked error
+  local installed target previous state message available phase locked error marker owner
   if ! command -v jq >/dev/null; then
     printf '%s\n' '{"installed":null,"target":null,"available":false,"state":"unavailable","message":"The upgrade requires jq."}'
     return 0
@@ -161,10 +186,21 @@ upgrade_info() {
   if [[ "$locked" == true && "$state" == running ]]; then
     :
   elif upgrade_pending; then
-    if [[ "$locked" == true && "$state" == completed ]]; then
+    marker=$(upgrade_pending_record)
+    owner=$(jq -r '.operation // ""' <<< "$marker")
+    if [[ "$locked" == true && "$state" == completed ]] &&
+      jq -e --argjson status "$previous" '. == {} or (.operation == "upgrade" and .request_id == $status.request_id)' <<< "$marker" >/dev/null; then
       state=running
       phase=finishing
       message='Saving the upgrade result.'
+    elif [[ "$owner" == restore ]]; then
+      state=unavailable
+      phase=recovery
+      if [[ "$locked" == true ]]; then
+        message='A restore is in progress. See Restore from backup.'
+      else
+        message='A restore needs recovery. See Restore from backup.'
+      fi
     elif [[ "$state" != failed || "$phase" != recovery ]]; then
       state=interrupted
       phase=recovery
@@ -259,6 +295,8 @@ remove_interrupted_copies() {
   # Only these temporary folders remain after an interrupted copy. Preserved projects are never removed.
   for leftover in "$upgrade_dir"/.backup-?????? "$upgrade_dir"/stage-?????? "$upgrade_dir"/.restore-stage-??????; do
     retention_private_directory "$leftover" || continue
+    # Older versions created the recovery marker before the backup copy. Keep that copy for recovery.
+    if [[ "${leftover##*/}" == .backup-* ]] && upgrade_pending; then continue; fi
     if [[ "$OSTYPE" == linux* ]]; then
       retention_unmounted "$leftover" || continue
       rm -rf --one-file-system -- "$leftover" || true
@@ -268,6 +306,8 @@ remove_interrupted_copies() {
   done
   for leftover in "$upgrade_dir"/displaced-??????; do
     retention_private_directory "$leftover" || continue
+    [[ ! -e "$leftover/project" && ! -L "$leftover/project" ]] || continue
+    rm -f -- "$leftover/$restore_preserved_record"
     rmdir -- "$leftover" 2>/dev/null || true
   done
   return 0
@@ -313,15 +353,17 @@ upgrade_fail() {
 }
 
 cleanup_upgrade() {
-  local code=$1
+  local code=$1 running
   trap - EXIT
   set +e
   if (( code != 0 )); then
     if [[ "$upgrade_files_started" == true ]]; then
-      if [[ "$upgrade_launch_started" == true ]]; then
-        docker compose stop --timeout "$upgrade_stop_timeout" >/dev/null 2>&1
-      fi
       upgrade_failure="$upgrade_failure Restore the matching backup before starting Fluxer."
+      if [[ "$upgrade_launch_started" == true ]] && { ! docker compose stop --timeout "$upgrade_stop_timeout" >/dev/null 2>&1 ||
+        ! running=$(docker ps --filter label=com.docker.compose.project=fluxer --format '{{.ID}}' 2>/dev/null) ||
+        [[ -n "$running" ]]; }; then
+        upgrade_failure="$upgrade_failure $upgrade_containers_warning"
+      fi
       write_upgrade_status failed recovery "$upgrade_failure"
     else
       if [[ "$upgrade_created_pending" == true ]]; then rm -f -- "$upgrade_pending_file"; fi
@@ -391,7 +433,7 @@ install_upgrade_file() {
 }
 
 run_upgrade() {
-  local expected=$1 index path error running env_digest backup_final
+  local expected=$1 index path error running env_digest backup_final marker
   local candidate_args=(--project-directory "$project_dir" --env-file "$project_dir/.env")
   upgrade_request_id=${2:-}
   [[ "$expected" =~ ^[0-9]{4}\.[0-9]{4}\.[0-9]{6}$ ]] || fail 'Select a valid bundled Fluxer release.'
@@ -494,7 +536,8 @@ run_upgrade() {
   upgrade_backup_dir=$backup_final
   upgrade_backup="$upgrade_backup_dir/project"
   # Until this marker exists, an interruption leaves the original release ready to start.
-  (set -o noclobber; : > "$upgrade_pending_file") || upgrade_fail 'Cannot reserve the upgrade recovery marker.'
+  marker=$(pending_marker_record upgrade "$upgrade_request_id") || upgrade_fail 'Cannot reserve the upgrade recovery marker.'
+  (set -o noclobber; printf '%s\n' "$marker" > "$upgrade_pending_file") || upgrade_fail 'Cannot reserve the upgrade recovery marker.'
   upgrade_created_pending=true
   write_upgrade_status running applying 'Applying the bundled release files.'
   sync_upgrade_storage "$upgrade_dir"

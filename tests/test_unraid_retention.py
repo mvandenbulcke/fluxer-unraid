@@ -1,3 +1,4 @@
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -5,7 +6,7 @@ import shutil
 import time
 import unittest
 
-from test_unraid_upgrade import TARGET, UnraidUpgradeFixture
+from test_unraid_upgrade import REPLACED_FILES, SOURCE, TARGET, UnraidUpgradeFixture
 
 
 class UnraidRetentionTests(UnraidUpgradeFixture, unittest.TestCase):
@@ -25,6 +26,25 @@ class UnraidRetentionTests(UnraidUpgradeFixture, unittest.TestCase):
         path = Path(json.loads(self.success("upgrade_info"))["backup"])
         self.assertTrue((path.parent / ".fluxer-retention.json").is_file())
         return path
+
+    def next_marked_backup(self):
+        """Return the project to the source release and upgrade it again."""
+        for name in REPLACED_FILES:
+            (self.project / name).write_bytes(self.original[name])
+        return self.marked_backup()
+
+    @staticmethod
+    def marker(backup):
+        return json.loads((backup.parent / ".fluxer-retention.json").read_text())
+
+    @staticmethod
+    def set_created(backup, when):
+        """Date a marked backup as if the clock showed this time when it was made."""
+        marker = backup.parent / ".fluxer-retention.json"
+        record = json.loads(marker.read_text())
+        record["created_at"] = when
+        marker.write_text(json.dumps(record))
+        os.utime(backup.parent, (when, when))
 
     def legacy_backup(self, backup, name):
         wrapper = self.backups / name
@@ -60,8 +80,9 @@ class UnraidRetentionTests(UnraidUpgradeFixture, unittest.TestCase):
 
         legacy = self.legacy_backup(marked, "backup-Leg123")
         self.assertTrue(marked.is_dir(), "Saving a policy must leave backups in place.")
-        self.success("retention_cleanup")
+        output = self.success("retention_cleanup")
         self.assertFalse(marked.exists())
+        self.assertIn(f"Backup retention: Removed {marked.parent.name} (Fluxer {SOURCE}, created 20", output)
         self.assertTrue(legacy.is_dir())
         self.assertTrue(incomplete.is_dir())
         self.assertEqual((displaced / "data").read_bytes(), b"data from before restore")
@@ -75,7 +96,7 @@ class UnraidRetentionTests(UnraidUpgradeFixture, unittest.TestCase):
         self.success("retention_set", "30")
         pending = self.backups / "pending"
         pending.touch()
-        self.success("retention_cleanup")
+        self.assertIn("Backup retention: Skipped. An upgrade or restore needs recovery.", self.success("retention_cleanup"))
         self.assertTrue(marked.is_dir())
         pending.unlink()
         self.success("retention_cleanup")
@@ -89,3 +110,82 @@ class UnraidRetentionTests(UnraidUpgradeFixture, unittest.TestCase):
         self.success("retention_set", "30")
         self.success("retention_cleanup")
         self.assertEqual((marked / "data/postgres-data/PG_VERSION").read_bytes(), b"changed copy\n")
+
+    def test_cleanup_reports_why_it_skipped(self):
+        marked = self.marked_backup()
+        self.legacy_backup(marked, "backup-Leg123")
+        self.advance_clock()
+        self.success("retention_set", "30")
+        self.backups.chmod(0o755)
+        output = self.success("retention_cleanup")
+        self.assertIn("Skipped. The backup folder must belong to root and use mode 700.", output)
+        self.assertTrue(marked.is_dir())
+        self.backups.chmod(0o700)
+        with open(self.env["FLUXER_LOCK_FILE"], "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            output = self.success("retention_cleanup")
+        self.assertIn("Skipped. Another Fluxer operation is in progress.", output)
+        self.assertTrue(marked.is_dir())
+
+    def test_cleanup_skips_when_a_backup_is_future_dated(self):
+        marked = self.marked_backup()
+        legacy = self.legacy_backup(marked, "backup-Leg123")
+        future = int(time.time()) + 60 * 86400
+        os.utime(legacy.parent, (future, future))
+        self.advance_clock()
+        self.success("retention_set", "30")
+        output = self.success("retention_cleanup")
+        self.assertIn("Skipped. backup-Leg123 has a creation time in the future. Check the NAS clock.", output)
+        self.assertTrue(marked.is_dir())
+
+        recent = int(time.time()) + 10 * 86400
+        os.utime(legacy.parent, (recent, recent))
+        self.success("retention_cleanup")
+        self.assertFalse(marked.exists())
+        self.assertTrue(legacy.is_dir())
+
+    def test_cleanup_keeps_the_most_recent_backup_when_the_clock_was_behind(self):
+        first = self.marked_backup()
+        second = self.next_marked_backup()
+        self.assertEqual([self.marker(first)["sequence"], self.marker(second)["sequence"]], [1, 2])
+        now = int(time.time())
+        self.set_created(first, now - 35 * 86400)
+        self.set_created(second, now - 400 * 86400)
+        self.success("retention_set", "30")
+        output = self.success("retention_cleanup")
+        self.assertTrue(second.is_dir(), "A clock that was behind must not remove the most recent backup.")
+        self.assertTrue(first.is_dir())
+        self.assertIn(f"Kept {second.parent.name}, the most recent backup", output)
+
+        third = self.next_marked_backup()
+        self.assertEqual(self.marker(third)["sequence"], 3)
+        self.success("retention_cleanup")
+        self.assertTrue(third.is_dir())
+        self.assertFalse(first.exists())
+        self.assertFalse(second.exists())
+
+    def test_failed_cleanup_sends_an_alert(self):
+        marked = self.marked_backup()
+        self.legacy_backup(marked, "backup-Leg123")
+        alerts = self.base / "notify.log"
+        self.write_executable(
+            Path(self.env["FLUXER_NOTIFY_SCRIPT"]),
+            "#!/usr/bin/env python3\nimport json, sys\n"
+            f"open({str(alerts)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n",
+        )
+        real_mktemp = shutil.which("mktemp")
+        self.write_executable(
+            self.base / "bin/mktemp",
+            f'#!/bin/sh\ncase "$*" in *.retention-delete-*) exit 1 ;; esac\nexec {real_mktemp} "$@"\n',
+        )
+        self.advance_clock()
+        self.success("retention_set", "30")
+        result = self.call("retention_cleanup")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Cannot detach an expired Fluxer backup.", result.stderr)
+        self.assertIn(f"Backup retention: Cannot remove {marked.parent.name}.", result.stdout)
+        sent = [json.loads(line) for line in alerts.read_text().splitlines()]
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][sent[0].index("-s") + 1], "Fluxer backup cleanup failed")
+        self.assertEqual(sent[0][sent[0].index("-i") + 1], "alert")
+        self.assertTrue(marked.is_dir())

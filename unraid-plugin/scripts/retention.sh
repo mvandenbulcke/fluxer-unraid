@@ -89,15 +89,42 @@ retention_inventory() {
   printf '%s\n' "${digest%% *}"
 }
 
+# Prints the order number for a new backup. Unlike file times, it does not depend on the clock.
+retention_next_sequence() {
+  local marker value highest=0
+  for marker in "$upgrade_dir"/backup-??????/"$retention_marker"; do
+    retention_private_file "$marker" || continue
+    value=$(jq -er '.sequence | numbers' "$marker" 2>/dev/null) || continue
+    [[ "$value" =~ ^[0-9]{1,15}$ ]] || continue
+    if (( value > highest )); then highest=$value; fi
+  done
+  printf '%s\n' "$(( highest + 1 ))"
+}
+
 retention_record_backup() {
-  local directory=$1 id=$2 backup="$1/project" release inventory timestamp marker="$1/$retention_marker"
+  local directory=$1 id=$2 backup="$1/project" release inventory timestamp sequence marker="$1/$retention_marker"
   valid_restore_id "$id" || return 1
   release=$(release_version "$backup/UPSTREAM.json") || return 1
   inventory=$(retention_inventory "$backup") || return 1
+  sequence=$(retention_next_sequence) || return 1
   (set -o noclobber; : > "$marker") || return 1
   timestamp=$(restore_path_timestamp "$directory") || return 1
   jq -nc --arg id "$id" --arg release "$release" --argjson created_at "$timestamp" --arg inventory "$inventory" \
-    '{schema: 1, id: $id, release: $release, created_at: $created_at, inventory: $inventory}' > "$marker"
+    --argjson sequence "$sequence" '
+    {schema: 1, id: $id, release: $release, created_at: $created_at, sequence: $sequence, inventory: $inventory}' > "$marker"
+}
+
+# Prints the order number of a backup. Markers from older versions have none.
+retention_marker_sequence() {
+  local directory=$1 id=$2 timestamp value
+  retention_private_file "$directory/$retention_marker" || return 1
+  timestamp=$(restore_path_timestamp "$directory") || return 1
+  [[ "$timestamp" =~ ^[0-9]+$ ]] || return 1
+  value=$(jq -er --arg id "$id" --argjson timestamp "$timestamp" '
+    select(.schema == 1 and .id == $id and .created_at == $timestamp) | .sequence | numbers' \
+    "$directory/$retention_marker" 2>/dev/null) || return 1
+  [[ "$value" =~ ^[0-9]{1,15}$ ]] || return 1
+  printf '%s\n' "$value"
 }
 
 retention_eligible_project() {
@@ -167,36 +194,76 @@ retention_detach() {
   fi
 }
 
+retention_log() { printf '%s Backup retention: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1"; }
+
 retention_cleanup() {
-  local days now cutoff rows id backup timestamp directory marker detached newest=''
-  retention_array_available && upgrade_dir_is_private || return 0
-  if upgrade_pending; then return 0; fi
+  local days now cutoff rows id backup timestamp directory marker detached release sequence
+  local newest='' latest='' latest_time=0 first_sequenced='' highest=0
+  retention_array_available || return 0
+  if ! upgrade_dir_is_private; then
+    if [[ -e "$upgrade_dir" || -L "$upgrade_dir" ]]; then
+      retention_log 'Skipped. The backup folder must belong to root and use mode 700.'
+    fi
+    return 0
+  fi
+  if upgrade_pending; then
+    retention_log 'Skipped. An upgrade or restore needs recovery.'
+    return 0
+  fi
   command -v jq >/dev/null || return 0
   days=$(retention_get_days)
   (( days > 0 )) || return 0
   now=$(date +%s) || return 0
+  [[ "$now" =~ ^[0-9]+$ ]] || return 0
   cutoff=$((now - days * 86400))
   rows=$(restore_backup_records | jq -sr 'sort_by(.created_at, .id) | reverse | .[].id') || return 0
   while IFS= read -r id; do
     valid_restore_id "$id" || continue
     backup=$(restore_backup_project "$id") || continue
-    if ! retention_eligible_project "$backup"; then continue; fi
-    marker="${backup%/project}/$retention_marker"
+    directory=${backup%/project}
+    timestamp=$(restore_path_timestamp "$directory") || continue
+    [[ "$timestamp" =~ ^[0-9]+$ ]] || continue
+    if (( timestamp > now + 86400 )); then
+      retention_log "Skipped. $id has a creation time in the future. Check the NAS clock."
+      return 0
+    fi
+    if sequence=$(retention_marker_sequence "$directory" "$id"); then
+      if [[ -z "$first_sequenced" ]]; then first_sequenced=$id; fi
+      if (( sequence > highest )); then
+        highest=$sequence
+        latest=$id
+        latest_time=$timestamp
+      fi
+    fi
+    [[ -z "$newest" ]] || continue
+    retention_eligible_project "$backup" || continue
+    marker="$directory/$retention_marker"
     if [[ -e "$marker" || -L "$marker" ]] && ! retention_certified_timestamp "$backup" "$id" >/dev/null; then continue; fi
     newest=$id
-    break
   done <<< "$rows"
   [[ -n "$newest" ]] || return 0
+  if [[ "$latest" == "$first_sequenced" ]]; then
+    latest=''
+  elif (( latest_time < cutoff )); then
+    # A wrong clock made the most recent backup look older than an earlier one. Keep it.
+    retention_log "Kept $latest, the most recent backup, because its creation time is out of order. Check the NAS clock."
+  fi
 
   for detached in "$upgrade_dir"/.retention-delete-*; do retention_prune_detached "$detached" "$cutoff"; done
   while IFS= read -r id; do
-    valid_restore_id "$id" && [[ "$id" != "$newest" ]] || continue
+    valid_restore_id "$id" && [[ "$id" != "$newest" && "$id" != "$latest" ]] || continue
     backup=$(restore_backup_project "$id") || continue
     directory=${backup%/project}
     timestamp=$(restore_path_timestamp "$directory") || continue
     [[ "$timestamp" =~ ^[0-9]+$ ]] && (( timestamp < cutoff )) || continue
     timestamp=$(retention_certified_timestamp "$backup" "$id") || continue
     (( timestamp < cutoff )) || continue
-    retention_detach "$directory" "$id" "$timestamp" "$cutoff" || fail 'Cannot detach an expired Fluxer backup.'
+    release=$(release_version "$backup/UPSTREAM.json") || release=unknown
+    if ! retention_detach "$directory" "$id" "$timestamp" "$cutoff"; then
+      retention_log "Cannot remove $id."
+      notify_failure 'Fluxer backup cleanup failed' "Cannot remove the expired backup $id. See /var/log/fluxer-unraid.log."
+      fail 'Cannot detach an expired Fluxer backup.'
+    fi
+    retention_log "Removed $id (Fluxer $release, created $(jq -nr --argjson time "$timestamp" '$time | todateiso8601'))."
   done <<< "$rows"
 }
