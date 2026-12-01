@@ -86,6 +86,10 @@ elif 'config' in args:
             config['services']['api']['ports'] = [{'target': 8080, 'published': '8080'}]
         print(json.dumps(config))
 elif 'pull' in args:
+    if os.environ.get('FAKE_PULL_SWAP'):
+        # Another user swaps a folder in at the project path.
+        project.rename(project.with_name('fluxer-real'))
+        Path(os.environ['FAKE_PULL_SWAP']).rename(project)
     if os.environ.get('FAKE_PULL_TOUCH_ENV') == '1':
         with (project / '.env').open('a') as env:
             env.write('FLUXER_EDITED_DURING_PULL=1\\n')

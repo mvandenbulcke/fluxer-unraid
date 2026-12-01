@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import sys
 import unittest
@@ -350,13 +351,17 @@ class UnraidUpgradeTests(UnraidUpgradeFixture, unittest.TestCase):
         self.assertEqual(self.upgrade_commands(), [])
         self.assertFalse((self.backups / "pending").exists())
         self.assertEqual(list(self.backups.glob("*backup-*")), [])
+        # Settings does not offer the upgrade until the permissions are fixed.
         status = self.info()
-        self.assertEqual(status["state"], "failed")
-        self.assertIn("chmod -R go-rwx .env secrets", status["message"])
+        self.assertFalse(status["available"])
+        self.assertEqual(status["state"], "unavailable")
+        self.assertIn("find .env secrets ! -type l -exec chmod go-rwx {} \\;", status["message"])
         self.assert_files(self.project, {**self.original, **self.preserved})
 
         caddyfile.chmod(0o600)
-        self.env["FAKE_STOP_CHMOD"] = str(self.project / "secrets/cloudflare-dns-token")
+        self.assertTrue(self.info()["available"])
+        token = self.project / "secrets/cloudflare-dns-token"
+        self.env["FAKE_STOP_CHMOD"] = str(token)
         result = self.call("upgrade", TARGET)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Other users can read or change files in the Fluxer project folder.", result.stderr)
@@ -364,7 +369,10 @@ class UnraidUpgradeTests(UnraidUpgradeFixture, unittest.TestCase):
         self.assertNotIn("up", self.upgrade_commands())
         self.assertFalse((self.backups / "pending").exists())
         self.assertEqual(list(self.backups.glob("*backup-*")), [], "No backup copies a project that other users can read")
+        self.assertFalse(self.info()["available"])
+        token.chmod(0o600)
         status = self.info()
+        self.assertEqual(status["state"], "failed")
         self.assertNotEqual(status["phase"], "recovery")
         self.assertIn("Select Start Fluxer", status["message"])
         self.assert_files(self.project, {**self.original, **self.preserved})
@@ -389,12 +397,16 @@ class UnraidUpgradeTests(UnraidUpgradeFixture, unittest.TestCase):
         self.assertIn("unsupported storage settings", rejected.stderr)
         self.assertNotIn("stop", self.upgrade_commands())
 
-    def test_start_updates_the_managed_ingress_and_keeps_the_upgrade_available(self):
+    def test_start_updates_the_managed_ingress_before_the_upgrade(self):
         # A plugin update can change compose.ingress.yml. Start then replaces the source release's file.
         source_ingress = self.original["compose.ingress.yml"]
         (self.plugin / "managed-ingress.txt").write_text(hashlib.sha256(source_ingress).hexdigest() + "\n")
         self.set_target_file("compose.ingress.yml", b"# compose.ingress.yml from the plugin update\n")
-        self.assertTrue(self.info()["available"])
+        # The new file can change the Compose layout, so Settings asks for Start first.
+        status = self.info()
+        self.assertFalse(status["available"])
+        self.assertEqual(status["state"], "unavailable")
+        self.assertEqual(status["message"], "Select Start Fluxer to update the managed ingress file before you upgrade.")
         result = self.call("start")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.project / "compose.ingress.yml").read_bytes(), self.target["compose.ingress.yml"])
@@ -404,20 +416,28 @@ class UnraidUpgradeTests(UnraidUpgradeFixture, unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_files(self.project, {**self.target, **self.preserved})
 
-    def test_upgrade_replaces_an_older_managed_ingress_file(self):
+    def test_older_managed_ingress_file_waits_for_start_before_the_upgrade(self):
         # A project that has not started since a plugin update can keep an older managed ingress file.
         ingress = self.project / "compose.ingress.yml"
         older = b"# compose.ingress.yml from an earlier plugin release\n"
         ingress.write_bytes(older)
         status = self.info()
         self.assertFalse(status["available"])
-        self.assertIn("compose.ingress.yml", status["message"])
+        self.assertIn("compose.ingress.yml differs from the supported source release", status["message"])
         (self.plugin / "managed-ingress.txt").write_text(f"# Earlier releases\n{hashlib.sha256(older).hexdigest()}\n")
-        self.assertTrue(self.info()["available"])
+        status = self.info()
+        self.assertFalse(status["available"])
+        self.assertEqual(status["state"], "unavailable")
+        self.assertEqual(status["message"], "Select Start Fluxer to update the managed ingress file before you upgrade.")
+        self.assertEqual(json.loads(self.call("auto_upgrade_info").stdout)["last_attempt"], None)
+        result = self.call("start")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(ingress.read_bytes(), self.target["compose.ingress.yml"])
+        status = self.info()
+        self.assertEqual((status["available"], status["state"]), (True, "ready"), status)
         result = self.call("upgrade", TARGET)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_files(self.project, {**self.target, **self.preserved})
-        self.assertEqual((self.backup() / "compose.ingress.yml").read_bytes(), older)
 
     def test_new_ingress_layout_asks_for_start_before_the_upgrade(self):
         older = b"# compose.ingress.yml from an earlier plugin release\n"
@@ -426,8 +446,8 @@ class UnraidUpgradeTests(UnraidUpgradeFixture, unittest.TestCase):
         self.env["FAKE_STAGE_LAYOUT_DRIFT"] = "1"
         result = self.call("upgrade", TARGET)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Select Start Fluxer to update the managed ingress file, then retry the upgrade.", result.stderr)
-        self.assertEqual(self.upgrade_commands(), ["config", "config"])
+        self.assertIn("Select Start Fluxer to update the managed ingress file before you upgrade.", result.stderr)
+        self.assertEqual(self.upgrade_commands(), [])
         self.assert_files(self.project, {**self.original, **self.preserved, "compose.ingress.yml": older})
 
         (self.project / "compose.ingress.yml").write_bytes(self.target["compose.ingress.yml"])
@@ -458,19 +478,40 @@ class UnraidUpgradeTests(UnraidUpgradeFixture, unittest.TestCase):
         self.assert_files(self.project, {**self.original, **LIVE_FILES})
         self.assert_original_release_can_start()
 
+    def test_upgrade_never_uses_a_folder_swapped_in_after_the_checks(self):
+        # Another user who can write to appdata swaps in a copy while the images download.
+        evil = self.base / "appdata" / "evil"
+        shutil.copytree(self.project, evil, symlinks=True)
+        self.env["FAKE_PULL_SWAP"] = str(evil)
+        result = self.call("upgrade", TARGET)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("The Fluxer project folder was moved or replaced during this operation.", result.stderr)
+        self.assertIn("pull", self.upgrade_commands())
+        self.assertNotIn("stop", self.upgrade_commands())
+        self.assertNotIn("up", self.upgrade_commands())
+        self.assertFalse((self.backups / "pending").exists())
+        self.assertEqual(list(self.backups.glob("*backup-*")), [])
+        self.assert_files(self.base / "appdata" / "fluxer-real", {**self.original, **self.preserved})
+        self.assert_files(self.project, {**self.original, **self.preserved})
+
     def test_upgrade_asks_to_apply_saved_cloudflare_tokens_first(self):
         # The proxy containers must use the saved tokens before the backup records them.
         marker = self.project / ".cloudflare-tokens-changed"
         marker.touch()
+        message = "Select Start Fluxer to apply the saved Cloudflare tokens before you upgrade."
+        status = self.info()
+        self.assertEqual((status["available"], status["state"], status["message"]), (False, "unavailable", message))
         result = self.call("upgrade", TARGET)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Select Start Fluxer to apply the saved Cloudflare tokens before you upgrade.", result.stderr)
+        self.assertIn(message, result.stderr)
         self.assertEqual(self.upgrade_commands(), [])
         self.assertTrue(marker.exists())
         self.assert_files(self.project, {**self.original, **self.preserved})
 
-        self.assert_original_release_can_start()
+        start = self.call("start")
+        self.assertEqual(start.returncode, 0, start.stderr)
         self.assertFalse(marker.exists())
+        self.assertTrue(self.info()["available"])
         result = self.call("upgrade", TARGET)
         self.assertEqual(result.returncode, 0, result.stderr)
 

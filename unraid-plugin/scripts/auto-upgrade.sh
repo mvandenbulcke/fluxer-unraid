@@ -126,6 +126,7 @@ auto_upgrade_run() {
     return 0
   fi
   if ! write_auto_upgrade_settings true "$upgrade_target"; then
+    auto_upgrade_log 'Failed. Cannot record the scheduled upgrade attempt.'
     notify_failure 'Fluxer scheduled upgrade failed' 'Cannot record the scheduled upgrade attempt.'
     fail 'Cannot record the scheduled upgrade attempt.'
   fi

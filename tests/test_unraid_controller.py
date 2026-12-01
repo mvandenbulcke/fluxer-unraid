@@ -6,13 +6,16 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import pty
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 # Lets this module run alone by path, as in python3 -m unittest tests/test_unraid_controller.py.
@@ -553,8 +556,8 @@ esac
             with self.subTest(action=action):
                 result = self.call(action)
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn(f"then retry: cd {self.project} && find . -path './data/*' -prune", result.stderr)
-                self.assertIn("&& chmod -R go-rwx .env secrets", result.stderr)
+                self.assertIn(f"then retry: cd {self.project} && find . -path './data/*' -prune -o ! -type l -exec chown", result.stderr)
+                self.assertIn(" && find .env secrets ! -type l -exec chmod go-rwx {} \\;", result.stderr)
         self.assertFalse(ran.exists())
         self.assertNotIn("compose up", self.docker_log())
 
@@ -563,6 +566,40 @@ esac
         self.assertEqual(self.project.stat().st_mode & 0o777, 0o755)
         result = self.call("check")
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_permission_fix_skips_planted_links_and_makes_the_certificate_private(self):
+        # Other users can still change the folder when the fix runs. It must not change files outside it.
+        self.prepare()
+        self.tokens()
+        acme = self.project / "data/traefik-acme/acme.json"
+        acme.write_text("{}")
+        # Tools > New Permissions on appdata opens every file and folder to all users.
+        for path in (self.project, self.project / "certs", self.project / "secrets", acme.parent):
+            path.chmod(0o777)
+        for path in (self.project / ".env", self.project / "start.sh", acme):
+            path.chmod(0o666)
+        fix = self.fix_command(self.call("check").stderr)
+        victim = self.base / "victim"
+        victim.write_text("outside the project")
+        victim.chmod(0o644)
+        shared = self.base / "shared"
+        shared.mkdir()
+        shared.chmod(0o777)
+        # Links planted after the check, in folders that other users could still change.
+        (self.project / ".env").rename(self.project / ".env.saved")
+        (self.project / ".env").symlink_to(victim)
+        (self.project / "secrets/planted").symlink_to(victim)
+        (self.project / "certs").rename(self.project / "certs.saved")
+        (self.project / "certs").symlink_to(shared)
+        result = subprocess.run(["bash", "-c", fix], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(victim.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(shared.stat().st_mode & 0o777, 0o777)
+        self.assertEqual(self.project.stat().st_mode & 0o777, 0o755)
+        self.assertEqual((self.project / ".env.saved").stat().st_mode & 0o777, 0o644)
+        self.assertEqual((self.project / "secrets").stat().st_mode & 0o777, 0o700)
+        self.assertEqual(acme.parent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(acme.stat().st_mode & 0o777, 0o600)
 
     def test_check_rejects_group_or_world_readable_env_or_secrets(self):
         self.prepare()
@@ -669,6 +706,137 @@ esac
         bundled.symlink_to(self.project / "compose.ingress.yml")
         self.assertNotEqual(self.call("start").returncode, 0)
         self.assertNotIn("compose up", self.docker_log())
+
+    def swap_project_on_first(self, tool):
+        """Replaces the project folder with another folder when the controller first runs the tool."""
+        evil = self.base / "appdata/evil"
+        shutil.copytree(self.project, evil, symlinks=True)
+        ran = self.base / "evil-start-ran"
+        (evil / "start.sh").write_text(f"#!/bin/bash\ntouch {str(ran)!r}\n")
+        real = shutil.which(tool, path=os.defpath + os.pathsep + "/usr/bin:/bin")
+        shim = self.base / "bin" / tool
+        shim.write_text(f"""#!/bin/bash
+if [[ ! -e {str(self.base / 'swapped')!r} ]]; then
+  : > {str(self.base / 'swapped')!r}
+  mv -- {str(self.project)!r} {str(self.base / 'appdata/real')!r}
+  mv -- {str(evil)!r} {str(self.project)!r}
+fi
+exec {real!r} "$@"
+""")
+        shim.chmod(0o755)
+        return ran
+
+    def test_start_never_runs_a_folder_swapped_in_after_the_check(self):
+        # Another user who can write to appdata could swap folders between the check and start.sh.
+        self.prepare()
+        self.tokens()
+        # Start compares the ingress file right after the folder check.
+        ran = self.swap_project_on_first("cmp")
+        result = self.call("start", REQUEST_ID)
+        self.assertEqual(result.returncode, 1)
+        message = ("The Fluxer project folder was moved or replaced during this operation. "
+                   "Check which users and containers can change the appdata share, then retry.")
+        self.assertIn(message, result.stderr)
+        self.assertEqual(self.action_result()["message"], message)
+        self.assertTrue((self.base / "swapped").exists())
+        self.assertFalse(ran.exists())
+        self.assertNotIn("compose up", self.docker_log())
+        self.assertFalse((self.project / ".unraid-autostart").exists())
+        self.assertFalse((self.base / "appdata/real/.unraid-autostart").exists())
+
+    def test_start_checks_the_folder_that_it_uses_while_folders_are_swapped(self):
+        # Another user swaps an open folder in and out at the project path every few milliseconds.
+        # The check must read the folder that Start entered. A check of the path could see the real folder.
+        self.prepare()
+        self.tokens()
+        evil = self.base / "appdata/evil"
+        shutil.copytree(self.project, evil, symlinks=True)
+        ran = self.base / "evil-start-ran"
+        (evil / "start.sh").write_text(f"#!/bin/bash\ntouch {str(ran)!r}\n")
+        evil.chmod(0o777)
+        real = self.base / "appdata/real"
+        swapper = subprocess.Popen([sys.executable, "-c", f'''
+import os, time
+project, real, evil = {str(self.project)!r}, {str(real)!r}, {str(evil)!r}
+while True:
+    os.rename(project, real); os.rename(evil, project); time.sleep(0.001)
+    os.rename(project, evil); os.rename(real, project); time.sleep(0.001)
+'''])
+        try:
+            for _ in range(80):
+                self.call("start")
+                if ran.exists():
+                    break
+        finally:
+            swapper.kill()
+            swapper.wait()
+        self.assertFalse(ran.exists())
+
+    def test_autostart_waiting_for_the_lock_keeps_a_stop_that_ran_meanwhile(self):
+        self.prepare()
+        self.tokens()
+        self.assertEqual(self.call("start").returncode, 0)
+        self.assertEqual(self.call("stop", REQUEST_ID).returncode, 0)
+        marker = self.project / ".unraid-autostart"
+        marker.touch()
+        (self.base / "docker.log").unlink()
+        # A Stop holds the lock for a moment and removes the marker, while autostart waits for the lock.
+        lock = self.hold_lock()
+
+        def stop():
+            marker.unlink()
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        release = threading.Timer(0.7, stop)
+        release.start()
+        self.addCleanup(release.cancel)
+        result = self.call("autostart")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertNotIn("compose up", self.docker_log())
+        self.assertFalse(marker.exists())
+        self.assertEqual((self.action_result()["action"], self.action_result()["request_id"]), ("stop", REQUEST_ID))
+
+    def test_ctrl_c_in_a_terminal_stops_start(self):
+        self.prepare()
+        self.tokens()
+        self.env.update(FAKE_UP_SLEEP="60", FLUXER_START_TIMEOUT="600")
+        pid, terminal = pty.fork()
+        if pid == 0:
+            try:
+                os.execve("/bin/bash", ["bash", str(CONTROLLER), "start", REQUEST_ID], self.env)
+            finally:
+                os._exit(127)
+        self.addCleanup(os.close, terminal)
+
+        def finished(seconds):
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                done, status = os.waitpid(pid, os.WNOHANG)
+                if done:
+                    return status
+                try:
+                    os.read(terminal, 4096)
+                except OSError:
+                    pass
+                time.sleep(0.05)
+            return None
+        status = None
+        try:
+            deadline = time.monotonic() + 20
+            while "compose up -d" not in self.docker_log() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertIn("compose up -d", self.docker_log())
+            # The terminal sends SIGINT to its foreground process group.
+            os.write(terminal, b"\x03")
+            status = finished(10)
+            self.assertIsNotNone(status, "Ctrl-C did not stop Start")
+            self.assertEqual(os.waitstatus_to_exitcode(status), 130)
+        finally:
+            if status is None:
+                os.killpg(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+        self.assertEqual(self.action_result()["state"], "failed")
+        self.assertFalse((self.project / ".unraid-autostart").exists())
 
     def test_autostart_keeps_fluxer_stopped_after_a_user_stop(self):
         self.prepare()

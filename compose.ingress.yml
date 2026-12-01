@@ -23,6 +23,10 @@ services:
       - --certificatesresolvers.dns-cloudflare.acme.dnschallenge.resolvers=1.1.1.1:53,1.0.0.1:53
       - --certificatesresolvers.dns-cloudflare.acme.dnschallenge.propagation.disableanschecks=true
       - --certificatesresolvers.dns-cloudflare.acme.dnschallenge.propagation.requireallrns=true
+    # Compose copies the route in configs at the end of this file into Traefik when it creates the
+    # container. Versions before 2.37.3 never copy it again. This label makes a new domain recreate Traefik.
+    labels:
+      fluxer.route-host: ${FLUXER_DOMAIN:?Set FLUXER_DOMAIN in .env}
     environment:
       CF_DNS_API_TOKEN_FILE: /run/secrets/cloudflare-dns-token
       CLOUDFLARE_PROPAGATION_TIMEOUT: "3600"

@@ -45,6 +45,13 @@ class UnraidSettingsPageTests(unittest.TestCase):
         self.assertIn("'The controller did not report a result. Refresh the status and check ' + logPath + '.'", self.script)
         self.assertIn("tracked.action === 'start' || tracked.action === 'stop' ? action : data[tracked.action]", self.script)
 
+    def test_a_refused_start_hides_the_previous_result(self):
+        # The check refuses a Start before it runs. The line below the buttons must not show an older result.
+        self.assertIn("if (action === 'start' && lastAction.state !== 'running') {", self.script)
+        self.assertIn("hiddenAction = actionKey(lastAction);", self.script)
+        self.assertIn("if (hiddenAction !== null && actionKey(info) !== hiddenAction) { hiddenAction = null; }", self.script)
+        self.assertIn("if (labels[info.action] && info.state !== 'idle' && hiddenAction === null) {", self.script)
+
     def test_times_use_the_local_time_formatter(self):
         for expression in ("localTime(backup.created_at)", "localTime(project.created_at)"):
             self.assertIn(expression, self.script)

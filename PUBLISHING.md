@@ -23,11 +23,13 @@ The builder checks the target files against the manifest. The guided upgrade che
 
 ## Change the managed ingress file
 
-The plugin manages `compose.ingress.yml` in each project. **Start Fluxer** replaces a project file whose SHA256 is in `unraid-plugin/managed-ingress.txt` with the bundled file. It refuses any other changed file and names the bundled copy to install instead. A merged file counts as a change. The guided upgrade accepts the source file, a listed file, or the bundled file. If a listed file has another Compose layout, the upgrade asks for **Start Fluxer** first. The scheduled upgrade skips the project until **Start Fluxer** updates it.
+The plugin manages `compose.ingress.yml` in each project. **Start Fluxer** replaces a project file whose SHA256 is in `unraid-plugin/managed-ingress.txt` with the bundled file. It refuses any other changed file and names the bundled copy to install instead. A merged file counts as a change. The guided and scheduled upgrades need the bundled file. While the project has the source file or a listed file, Settings asks for **Start Fluxer** first, and the scheduled upgrade skips the project.
 
 1. Before you change `compose.ingress.yml`, add the SHA256 of the shipped file to `unraid-plugin/managed-ingress.txt`. Put one checksum on each line.
 2. In `unraid-plugin/upgrade.tsv`, keep the shipped checksum as the source and use the new file for the target. The builder fails when the source checksum is missing from the managed list.
 3. Run the package tests. They check every committed version of `compose.ingress.yml` against the list.
+
+Docker Compose copies the Traefik route in `configs` into the container only when it creates the container, and the route is not part of the `traefik` service. The `fluxer.route-host` label puts the domain into the service, so a new domain recreates Traefik. When you change the route itself, also change the `traefik` service, for example that label.
 
 ### Update the proxy images
 

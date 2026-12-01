@@ -76,7 +76,7 @@ The plugin changes the domain to lowercase. An error names the field to correct,
 
 The certificate email goes to Let's Encrypt. The plugin saves the application keys and tokens under `/mnt/user/appdata/fluxer`. It preserves existing application keys. The project folder must stay private. See [Keep the project folder private](#keep-the-project-folder-private).
 
-The first image download can take several minutes. A line under the **Start Fluxer** button shows the result, such as "Start, *time*: Fluxer start completed." A failed result is red and names the log file. The status box shows the Docker status of each service. After a start, the page refreshes the status every 10 seconds for up to 5 minutes while a service is still starting. If the start does not finish within 45 minutes, the plugin stops it. Check the network connection, then select **Start Fluxer** again.
+The first image download can take several minutes. A line under the **Start Fluxer** button shows the result, such as "Start, *time*: Fluxer start completed." A failed result is red and names the log file. Settings checks the project before it starts Fluxer. If the check fails, the reason appears in red next to the buttons and the line shows no older result. Start did not run, so the log has no entry for it. The status box shows the Docker status of each service. After a start, the page refreshes the status every 10 seconds for up to 5 minutes while a service is still starting. If the start does not finish within 45 minutes, the plugin stops it. Check the network connection, then select **Start Fluxer** again.
 
 Follow the next section while the tunnel connector connects.
 
@@ -163,13 +163,17 @@ Docker runs the project files as root. The plugin refuses to use a project folde
 - Outside `data/`, the project must not contain symbolic links. A linked `data/` folder is refused too. The plugin does not check the folders inside `data/`, because the containers own them.
 - `.env`, the `secrets/` folder, and the token files in it must not be readable or writable by the group or other users.
 
-**Start Fluxer**, automatic start, and the guided upgrade check these rules. The scheduled upgrade skips a project that fails them. **Save setup** makes an empty project folder private and refuses a folder with files that fails them. **Stop Fluxer**, status, **Restore backup**, and **Save tokens** do not check them.
+**Start Fluxer**, automatic start, and the guided upgrade check these rules. The scheduled upgrade skips a project that fails them. Settings does not offer **Upgrade Fluxer** while the project fails them. **Save setup** makes an empty project folder private and refuses a folder with files that fails them. **Stop Fluxer**, status, **Restore backup**, and **Save tokens** do not check them.
 
-**Tools > New Permissions** on the `appdata` share makes the project files writable by other users. Fluxer then stops at the next start or upgrade. Run this command in the Unraid terminal to fix the permissions:
+Users and containers that can change the `appdata` share can also replace the whole project folder. Start, setup, and the upgrade use the folder that they checked. If the folder is moved or replaced while they run, they stop with "The Fluxer project folder was moved or replaced during this operation." Give write access to `/mnt/user/appdata` only to users and containers that you trust.
+
+Do not run **Tools > New Permissions** on the `appdata` share. It gives every file and folder in the share to other users. Fluxer then stops at the next start or upgrade. If it ran, run this command in the Unraid terminal:
 
 ```bash
-cd /mnt/user/appdata/fluxer && find . -path './data/*' -prune -o -exec chown -h root:root {} + -exec chmod go-w {} + && chmod -R go-rwx .env secrets
+cd /mnt/user/appdata/fluxer && find . -path './data/*' -prune -o ! -type l -exec chown root:root {} \; -exec chmod go-w {} \; && find .env secrets ! -type l -exec chmod go-rwx {} \; && find data/traefik-acme -maxdepth 1 ! -type l -exec chown root:root {} \; -exec chmod u=rwX,go= {} \;
 ```
+
+The command skips symbolic links, so it changes nothing outside the project. The last part makes the Traefik certificate file `acme.json` private again. Traefik ignores that file while other users can read it, and the hostname then returns 502. New Permissions also changes the folders that the containers own in `data/`. After **Start Fluxer**, check the status box. Read the log of any service that does not become healthy, starting with `traefik`. New Permissions changes the backups and settings files in `fluxer-upgrades` too. See [Upgrade, restore, or backup problems](troubleshooting.md#upgrade-restore-or-backup-problems).
 
 New projects use mode 755 for the `certs`, `ca`, `caddy.d`, and `caddy.d/sites` folders, so the containers can read them. Projects from earlier plugin versions can use mode 700. Before you add a custom CA, a certificate, or a Caddy snippet to such a project, run `chmod 755 certs ca caddy.d caddy.d/sites` in the project folder. Keep private key files in `certs/` at mode 600.
 
@@ -180,7 +184,7 @@ The plugin writes to `/var/log/fluxer-unraid.log`. Only root can read it. Unraid
 - Start, Stop, and automatic start results, such as `Start: Started.` or `Automatic start: Failed.` with the reason.
 - Upgrade and restore messages, including the reason for a failure. Upgrades and restores leave out Docker output, because it can contain secrets.
 - The Docker Compose output of Start and Stop.
-- Scheduled upgrade results, such as `Scheduled upgrade: Skipped` with the release and reason, or `Scheduled upgrade: Starting the upgrade to` the release.
+- Scheduled upgrade results, such as `Scheduled upgrade: Skipped` with the release and reason, `Scheduled upgrade: Starting the upgrade to` the release, and then `Scheduled upgrade: Completed the upgrade to` the release or `Scheduled upgrade: Failed.` with the reason.
 - Backup cleanup results, such as `Backup retention: Removed` with the backup name.
 - Certificate warnings, such as `Certificate check:` with the end date.
 
@@ -203,7 +207,7 @@ A successful scheduled upgrade sends no notification. Guided upgrades and restor
 
 A plugin update replaces the management code. It waits up to 60 seconds for a running Fluxer operation. If the operation still runs, the update fails with "A Fluxer operation is running. Update the plugin after it finishes." The update removes plugin files that the new version no longer ships. It also removes older package archives from the boot device. The plugin supports Unraid 7 only. Unraid refuses to install it on Unraid 8.
 
-**Start Fluxer** also replaces a managed `compose.ingress.yml` from an earlier plugin version with the bundled file. It then recreates the Traefik and Cloudflare Tunnel containers. Application keys and data stay unchanged. Automatic start after a reboot does the same. The plugin does not support custom changes to `compose.ingress.yml`. A changed file stops **Start Fluxer** and automatic start until you replace it with the bundled copy. See [the ingress message](troubleshooting.md#start-reports-local-ingress-changes).
+**Start Fluxer** also replaces a managed `compose.ingress.yml` from an earlier plugin version with the bundled file. It then recreates the Traefik and Cloudflare Tunnel containers. **Upgrade Fluxer** stays unavailable until Start has done this. Application keys and data stay unchanged. Automatic start after a reboot does the same. The plugin does not support custom changes to `compose.ingress.yml`. A changed file stops **Start Fluxer** and automatic start until you replace it with the bundled copy. See [the ingress message](troubleshooting.md#start-reports-local-ingress-changes).
 
 CA Auto Update Applications can install a newer published plugin package when Fluxer is selected for plugin updates. Use **Upgrade Fluxer** or enable automatic upgrades to apply its bundled application release. Keep individual Fluxer containers out of scheduled Docker updates so the services stay on the same release. [CA plugin updater](https://github.com/Squidly271/ca.update.applications/blob/master/source/ca.update.applications/usr/local/emhttp/plugins/ca.update.applications/scripts/updateApplications.php#L62-L98)
 
@@ -233,7 +237,7 @@ Clients and links use the instance domain. Change it only before other people us
 1. Select **Stop Fluxer**.
 2. Set `FLUXER_DOMAIN` in `.env` to the new lowercase hostname.
 3. In Cloudflare, change the tunnel's public hostname and **Origin Server Name** to the new hostname. The DNS API token must cover the new domain.
-4. Select **Start Fluxer**. Traefik requests a certificate for the new hostname.
+4. Select **Start Fluxer**. Start recreates Traefik with the new hostname, and Traefik requests a certificate for it.
 
 ### Remove Fluxer completely
 
@@ -268,6 +272,8 @@ Before Fluxer stops, the plugin checks the free space for the local copy. It nee
 
 The guided upgrade is unavailable when the bundled release adds settings that the project's `.env` does not have. Settings then names those settings. Use the [manual upgrade guide](manual-deployment.md#storage-and-updates) for that release.
 
+It is also unavailable until **Start Fluxer** has installed the bundled ingress file and applied saved Cloudflare tokens. Settings then says "Select Start Fluxer to update the managed ingress file before you upgrade." or "Select Start Fluxer to apply the saved Cloudflare tokens before you upgrade." Select **Start Fluxer**, wait for it to finish, then upgrade. A project folder that fails the [privacy rules](#keep-the-project-folder-private) also makes it unavailable.
+
 1. In **Settings > Fluxer**, compare **Installed Fluxer release** with **Bundled Fluxer release** under **Application upgrade**.
 2. During a maintenance window, select **Upgrade Fluxer** and confirm the target release.
 3. Monitor progress on the Settings page. The plugin checks the new Compose configuration, downloads the images, and checks the free space before it stops the services. Fluxer can stay offline for about 10 minutes while the new release passes its health checks.
@@ -296,7 +302,7 @@ The plugin checks daily at 04:00 in the NAS time zone. It checks the Fluxer rele
 
 The scheduled job uses the same checks and local backup as **Upgrade Fluxer**. It stops Fluxer while it copies the project and applies the new release.
 
-The job skips a day without using its attempt when Fluxer is not ready for an upgrade. For example, Fluxer is stopped, recovery is pending, a service is not running, the project fails a check, or saved tokens are not yet applied. It also skips a project whose managed ingress file **Start Fluxer** has not yet updated. Each skip writes `Scheduled upgrade: Skipped` with the release and reason to `/var/log/fluxer-unraid.log`.
+The job skips a day without using its attempt when Fluxer is not ready for an upgrade. For example, Fluxer is stopped, recovery is pending, a service is not running, the project fails a check, or saved tokens are not yet applied. It also skips a project whose managed ingress file **Start Fluxer** has not yet updated. Each skip writes `Scheduled upgrade: Skipped` with the release and reason to `/var/log/fluxer-unraid.log`. When another Fluxer operation runs at that time, the line is `Scheduled upgrade: Skipped. Another Fluxer operation is in progress.` without the release. With automatic upgrades off, the job writes nothing.
 
 **Last attempted release:** shows the target of the last failed or scheduled upgrade. The daily check does not retry that release, even after a failed **Upgrade Fluxer**. Correct the reported error, then select **Upgrade Fluxer** to retry. Unraid sends an alert when a scheduled upgrade fails. See [Logs and alerts](#logs-and-alerts).
 
