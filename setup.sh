@@ -17,7 +17,7 @@ for label in "${domain_labels[@]}"; do
   [[ -n "$label" && ${#label} -le 63 && "$label" != -* && "$label" != *- ]] || fail 'The domain contains an invalid label.'
 done
 [[ "$domain" != *. && "$domain" != *..* ]] || fail 'The domain contains an empty label.'
-[[ "$email" == ?*@?*.?* && "$email" != *[!a-zA-Z0-9@._+%-]* ]] || fail 'Enter an email address for certificate notices.'
+[[ "$email" == ?*@?*.?* && "$email" != *[!a-zA-Z0-9@._+%-]* ]] || fail 'Enter an email address for the certificate account.'
 [[ "$nas_ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || fail 'Enter the private LAN IPv4 address of the NAS.'
 octet1=$((10#${BASH_REMATCH[1]}))
 octet2=$((10#${BASH_REMATCH[2]}))

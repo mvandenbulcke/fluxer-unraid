@@ -126,6 +126,79 @@ check_project_privacy() {
   error=$(project_privacy_error)
   [[ -z "$error" ]] || fail "$error"
 }
+# Traefik renews a certificate about 30 days before it expires. A certificate that expires sooner did not renew.
+certificate_warning_days=20
+# Sets certificate_domain, certificate_end and certificate_state: none, valid, expiring, expired or unknown.
+# It reads only the certificate field from acme.json, never a private key.
+read_certificate() {
+  local data acme encoded pem
+  certificate_end=''
+  certificate_state=unknown
+  certificate_domain=$(env_value FLUXER_DOMAIN) || certificate_domain=''
+  data=$(env_value FLUXER_DATA_DIR) || data=''
+  [[ -n "$certificate_domain" && -n "$data" ]] || return 1
+  acme="$data/traefik-acme/acme.json"
+  if [[ ! -e "$acme" && ! -L "$acme" ]]; then
+    certificate_state=none
+    return 0
+  fi
+  { [[ -f "$acme" && ! -L "$acme" ]] && command -v jq >/dev/null && command -v openssl >/dev/null; } || return 0
+  encoded=$(jq -r --arg domain "$certificate_domain" '
+    first(.["dns-cloudflare"].Certificates[]? | select(.domain.main == $domain) | .certificate | strings) // ""' "$acme" 2>/dev/null) || return 0
+  if [[ -z "$encoded" ]]; then
+    certificate_state=none
+    return 0
+  fi
+  pem=$(base64 -d <<< "$encoded" 2>/dev/null) || return 0
+  certificate_end=$(openssl x509 -noout -enddate <<< "$pem" 2>/dev/null) || return 0
+  certificate_end=${certificate_end#notAfter=}
+  if ! openssl x509 -noout -checkend 0 <<< "$pem" >/dev/null 2>&1; then
+    certificate_state=expired
+  elif ! openssl x509 -noout -checkend $(( certificate_warning_days * 86400 )) <<< "$pem" >/dev/null 2>&1; then
+    certificate_state=expiring
+  else
+    certificate_state=valid
+  fi
+  return 0
+}
+certificate_message() {
+  case "$certificate_state" in
+    none) printf 'No certificate for %s yet. Traefik requests it after Fluxer starts.' "$certificate_domain" ;;
+    valid) printf 'The certificate for %s is valid until %s.' "$certificate_domain" "$certificate_end" ;;
+    expiring) printf 'The certificate for %s expires on %s. Its renewal may be failing. Check the traefik container log.' "$certificate_domain" "$certificate_end" ;;
+    expired) printf 'The certificate for %s expired on %s. Check the traefik container log.' "$certificate_domain" "$certificate_end" ;;
+    *) printf 'Cannot read the certificate for %s.' "$certificate_domain" ;;
+  esac
+  return 0
+}
+# Prints where the data folder is stored. Paths under /mnt/user go through the Unraid share file system.
+data_location_status() {
+  local data path folder name places='' disks=''
+  data=$(env_value FLUXER_DATA_DIR) || return 0
+  path=$(realpath -e -- "$data" 2>/dev/null) || return 0
+  if [[ "$path" == "$upgrade_mount_root/user/"* ]]; then
+    while IFS= read -r folder; do
+      [[ -n "$folder" ]] || continue
+      name=${folder#"$upgrade_mount_root/"}
+      name=${name%%/*}
+      places+="${places:+, }$name"
+      if [[ "$name" =~ ^disk[0-9]+$ ]]; then disks+="${disks:+, }$name"; fi
+    done <<< "$(share_backing_folders "$path")"
+    printf 'Data folder: %s%s\n' "$path" "${places:+ (on $places)}"
+  else
+    printf 'Data folder: %s\n' "$path"
+    name=${path#"$upgrade_mount_root/"}
+    name=${name%%/*}
+    if [[ "$path" == "$upgrade_mount_root/"* && "$name" =~ ^disk[0-9]+$ ]]; then disks=$name; fi
+  fi
+  if [[ -n "$disks" ]]; then
+    printf 'Some Fluxer data is on array disks: %s. Keep the appdata share on a pool. Array disks are slower and can pause while they spin up.\n' "$disks"
+  fi
+  if [[ "$path" == "$upgrade_mount_root/user/"* ]]; then
+    printf '%s\n' 'Fluxer reads its data through the /mnt/user share file system. An exclusive appdata share on a pool is faster.'
+  fi
+  return 0
+}
 # Earlier plugin releases shipped the ingress files in this list. Start and the guided upgrade replace them.
 managed_ingress_list="$plugin_dir/managed-ingress.txt"
 managed_ingress_known() {
@@ -264,6 +337,23 @@ case "$action" in
       # Status shows the exit code of a stopped container and the health of a running one.
       docker compose ps --all --format '{{.Service}}: {{.Status}}'
     fi
+    if retention_array_available && [[ -f "$project_dir/.env" ]]; then
+      data_location_status
+      if read_certificate; then printf '%s\n' "$(certificate_message)"; fi
+    fi
+    exit 0
+    ;;
+  certificate_check)
+    [[ $# == 0 ]] || fail 'The certificate check takes no arguments.'
+    # The daily job warns only while Fluxer should run. Stop removes the autostart marker.
+    if retention_array_available && [[ -f "$project_dir/.env" && -f "$project_dir/.unraid-autostart" ]] &&
+      read_certificate && [[ "$certificate_state" == expiring || "$certificate_state" == expired ]]; then
+      message=$(certificate_message)
+      printf '%s Certificate check: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$message"
+      subject='Fluxer certificate expires soon'
+      if [[ "$certificate_state" == expired ]]; then subject='Fluxer certificate expired'; fi
+      notify_failure "$subject" "$message"
+    fi
     exit 0
     ;;
   autostart)
@@ -331,7 +421,7 @@ case "$action" in
     action_request_id=${1:-}
     ;;
   prepare|upgrade|restore|retention_set|retention_cleanup|auto_upgrade_set|auto_upgrade_run) ;;
-  *) fail 'Use prepare, check, start, stop, status, autostart, action_info, upgrade_info, upgrade, restore_info, restore, retention_info, retention_set, retention_cleanup, auto_upgrade_info, auto_upgrade_set, or auto_upgrade_run.' ;;
+  *) fail 'Use prepare, check, start, stop, status, certificate_check, autostart, action_info, upgrade_info, upgrade, restore_info, restore, retention_info, retention_set, retention_cleanup, auto_upgrade_info, auto_upgrade_set, or auto_upgrade_run.' ;;
 esac
 
 mkdir -p -- "$(dirname -- "$lock_file")"

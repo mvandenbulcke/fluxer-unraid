@@ -1,4 +1,5 @@
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -125,6 +126,21 @@ class UnraidAutomaticUpgradeTests(UnraidUpgradeFixture, unittest.TestCase):
         self.assertNotIn("up", self.upgrade_commands())
         self.success("upgrade", TARGET)
         self.assertEqual(self.info()["installed"], TARGET)
+
+    def test_older_managed_ingress_waits_for_start_without_using_the_attempt(self):
+        # A plugin update can bring an ingress file with a new layout. Start installs it.
+        older = self.original["compose.ingress.yml"]
+        (self.plugin / "managed-ingress.txt").write_text(hashlib.sha256(older).hexdigest() + "\n")
+        self.set_target_file("compose.ingress.yml", b"# compose.ingress.yml from the plugin update\n")
+        self.enable()
+        output = self.success("auto_upgrade_run")
+        self.assertIn(f"Scheduled upgrade: Skipped {TARGET}. Select Start Fluxer to update the managed ingress file.\n", output)
+        self.assert_no_upgrade()
+
+        self.success("start")
+        self.success("auto_upgrade_run")
+        self.assertEqual(self.auto_info(), {"enabled": True, "last_attempt": TARGET})
+        self.assert_files(self.project, {**self.target, **self.preserved})
 
     def test_restore_turns_off_automatic_upgrades_and_keeps_attempt_history(self):
         control = self.project / "data/postgres-data/global/pg_control"

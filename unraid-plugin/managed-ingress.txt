@@ -3,3 +3,4 @@
 # The guided upgrade accepts these files too. Add the old digest when compose.ingress.yml changes.
 c6e52a07f1512dc2aa023635a78e08bbb6723c9332d50eb22e76c570ff46dd0e
 496889bf2a90d982a39d100ad46b00e685467bd8c5d61de6ce9622feee9f060c
+fd605c33a3fe50f6bf670c73be3952f4714c691cad433cb6eedd61ca0a7a94e8
