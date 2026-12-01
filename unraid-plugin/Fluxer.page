@@ -82,7 +82,7 @@ Markdown="false"
       <ul id="fluxer-restore-preserved"></ul>
       <p>A restore moves the project it replaces to one of these folders. Fluxer never deletes them. Delete a folder yourself when you no longer need its data.</p>
     </dd></dl>
-    <p>The list shows backup times in the time zone of this browser. For a custom layout or a backup kept elsewhere, use the <a href="https://github.com/mvandenbulcke/fluxer-unraid/blob/main/docs/manual-deployment.md#recover-from-an-upgrade" target="_blank" rel="noopener noreferrer">manual restore guide</a>.</p>
+    <p>The list shows backup times in the time zone of this browser. For a custom layout or a backup kept elsewhere, use the <a href="https://github.com/mvandenbulcke/fluxer-unraid/blob/main/docs/manual-deployment.md#restore-a-backup-by-hand" target="_blank" rel="noopener noreferrer">manual restore guide</a>.</p>
   </div>
   <form id="fluxer-retention" hidden>
     <table class="unraid" role="presentation"><thead><tr><td role="heading" aria-level="3">Backup retention</td></tr></thead></table>

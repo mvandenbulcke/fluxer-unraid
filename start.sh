@@ -7,4 +7,4 @@ for name in cloudflare-dns-token cloudflare-tunnel-token; do
 done
 docker compose config --quiet
 docker compose up -d
-printf '%s\n' 'Check startup with: docker compose ps' 'Read README.md for the tunnel hostname and first admin account.'
+printf '%s\n' 'Check startup with: docker compose ps' 'Read docs/installation.md for the tunnel route and the first administrator account.'

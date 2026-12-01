@@ -34,7 +34,7 @@ The deployment uses two separate credentials:
 3. Select the Docker connector instructions.
 4. Copy the token from the connector command.
 
-Keep this page open. Some Cloudflare setup screens require the connector to connect before they allow hostname configuration. The plugin starts the connector after its first setup.
+Keep this page open. Some Cloudflare setup screens require the connector to connect before they allow hostname configuration. The plugin starts the connector when you select **Start Fluxer**. You can paste the whole connector command into the plugin. The plugin keeps only the token.
 
 See [Cloudflare's tunnel guide](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/).
 
@@ -72,9 +72,13 @@ Choose an expiration policy that supports unattended certificate renewal. If you
 | Cloudflare DNS token | The domain-scoped DNS API token |
 | Cloudflare Tunnel token | The tunnel connector token |
 
-The certificate email goes to Let's Encrypt. The plugin saves the application keys and tokens under `/mnt/user/appdata/fluxer`. It preserves existing application keys.
+The plugin changes the domain to lowercase. An error names the field to correct, such as the Cloudflare Tunnel token. After a successful save, the page says: "Setup saved. Select Start Fluxer, then add the public hostname shown under Cloudflare Tunnel route."
 
-The first image download can take several minutes. Use **Refresh status** to check progress. Follow the next section while the tunnel connector connects.
+The certificate email goes to Let's Encrypt. The plugin saves the application keys and tokens under `/mnt/user/appdata/fluxer`. It preserves existing application keys. The project folder must stay private. See [Keep the project folder private](#keep-the-project-folder-private).
+
+The first image download can take several minutes. A line under the **Start Fluxer** button shows the result, such as "Start, *time*: Fluxer start completed." A failed result is red and names the log file. The status box shows the Docker status of each service. After a start, the page refreshes the status every 10 seconds for up to 5 minutes while a service is still starting. If the start does not finish within 45 minutes, the plugin stops it. Check the network connection, then select **Start Fluxer** again.
+
+Follow the next section while the tunnel connector connects.
 
 ## Configure the HTTPS tunnel route
 
@@ -89,10 +93,10 @@ The first image download can take several minutes. Use **Refresh status** to che
 | Service URL | `https://traefik:443` |
 | Path | Empty, so every application path reaches Fluxer |
 | Origin Server Name | `chat.example.com` |
-| HTTP Host Header | `chat.example.com` |
+| HTTP Host Header | Optional. Leave it empty, or use `chat.example.com` |
 | No TLS Verify / Disable TLS certificate verification | Off |
 
-Use the same hostname as **Instance domain** in Unraid. Cloudflare creates the tunnel DNS route when you save the published application. The connector reaches Traefik inside the Docker network. The web app needs no inbound NAS web port.
+Use the same hostname as **Instance domain** in Unraid. The **Cloudflare Tunnel route** box on **Settings > Fluxer** shows the main values. Cloudflare passes the public hostname to Traefik when **HTTP Host Header** is empty. Cloudflare creates the tunnel DNS route when you save the published application. The connector reaches Traefik inside the Docker network. The web app needs no inbound NAS web port.
 
 Keep origin certificate verification enabled. Traefik gets the origin certificate through a DNS challenge. See [Cloudflare origin parameters](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/origin-parameters/).
 
@@ -127,11 +131,18 @@ Test text chat with a second account. Test voice and video from a separate inter
 
 ## Storage and backups
 
-The default project path is `/mnt/user/appdata/fluxer`. Unraid maps this user-share path to the pool selected for `appdata`. The pool can be an SSD or NVMe pool named `nand`, `cache`, or another name.
+The default project path is `/mnt/user/appdata/fluxer`. Unraid maps this user-share path to the pool selected for `appdata`. The pool can be an SSD or NVMe pool named `nand`, `cache`, or another name. An exclusive `appdata` share also works.
 
 For example, a pool named `nand` can store the project at `/mnt/nand/appdata/fluxer`. Check **Shares > appdata** for its primary and secondary storage settings. For an existing share, check its current data location before changing pools.
 
 All eight Fluxer volumes use bind mounts under the project's data folder. Traefik stores certificates there too. Docker images and container layers use Unraid's Docker storage location, which is separate from appdata. Check that location in **Settings > Docker** and check the pool for its share.
+
+The status box on **Settings > Fluxer** shows where the data folder is stored:
+
+- `Data folder:` shows the path. For a `/mnt/user` path, it also names each pool or disk that holds part of the folder.
+- A warning names any array disk that holds Fluxer data. Keep the `appdata` share on a pool. Array disks are slower and can pause while they spin up.
+- A note says when Fluxer reads its data through the `/mnt/user` share file system. An exclusive `appdata` share on a pool is faster.
+- One line shows the certificate for your domain and its end date.
 
 Unraid also stores the plugin manifest and cached package on its boot device. Those plugin files are separate from Fluxer's application data.
 
@@ -143,31 +154,135 @@ To make a consistent backup:
 
 Keep the database and its matching application keys together for restoration. A plugin archive is not an application-data backup.
 
+### Keep the project folder private
+
+Docker runs the project files as root. The plugin refuses to use a project folder that other users can change:
+
+- The project folder must be a real folder, not a symbolic link, and it must belong to root.
+- Outside `data/`, every file and folder must belong to root. None may be writable by the group or other users.
+- Outside `data/`, the project must not contain symbolic links. A linked `data/` folder is refused too. The plugin does not check the folders inside `data/`, because the containers own them.
+- `.env`, the `secrets/` folder, and the token files in it must not be readable or writable by the group or other users.
+
+**Start Fluxer**, automatic start, and the guided upgrade check these rules. The scheduled upgrade skips a project that fails them. **Save setup** makes an empty project folder private and refuses a folder with files that fails them. **Stop Fluxer**, status, **Restore backup**, and **Save tokens** do not check them.
+
+**Tools > New Permissions** on the `appdata` share makes the project files writable by other users. Fluxer then stops at the next start or upgrade. Run this command in the Unraid terminal to fix the permissions:
+
+```bash
+cd /mnt/user/appdata/fluxer && find . -path './data/*' -prune -o -exec chown -h root:root {} + -exec chmod go-w {} + && chmod -R go-rwx .env secrets
+```
+
+New projects use mode 755 for the `certs`, `ca`, `caddy.d`, and `caddy.d/sites` folders, so the containers can read them. Projects from earlier plugin versions can use mode 700. Before you add a custom CA, a certificate, or a Caddy snippet to such a project, run `chmod 755 certs ca caddy.d caddy.d/sites` in the project folder. Keep private key files in `certs/` at mode 600.
+
+## Logs and alerts
+
+The plugin writes to `/var/log/fluxer-unraid.log`. Only root can read it. Unraid keeps `/var/log` in memory, so a reboot clears the log. Result lines start with the date and time. The log receives:
+
+- Start, Stop, and automatic start results, such as `Start: Started.` or `Automatic start: Failed.` with the reason.
+- Upgrade and restore messages, including the reason for a failure. Upgrades and restores leave out Docker output, because it can contain secrets.
+- The Docker Compose output of Start and Stop.
+- Scheduled upgrade results, such as `Scheduled upgrade: Skipped` with the release and reason, or `Scheduled upgrade: Starting the upgrade to` the release.
+- Backup cleanup results, such as `Backup retention: Removed` with the backup name.
+- Certificate warnings, such as `Certificate check:` with the end date.
+
+Settings shows the last Start, Stop, or automatic start result under the buttons. The plugin keeps it in `/var/local/fluxer-unraid/action.json`, and a reboot clears it. Settings never shows Docker output. Read the container logs in the **Docker** tab for details.
+
+Unraid sends an alert notification for these failures only:
+
+| Subject | Cause |
+| --- | --- |
+| Fluxer scheduled upgrade failed | The scheduled upgrade failed. The alert contains the reason. |
+| Fluxer backup cleanup failed | Cleanup could not remove an expired backup. |
+| Fluxer certificate expires soon | The certificate expires within 20 days. Its renewal may be failing. |
+| Fluxer certificate expired | The certificate has expired. |
+
+The plugin checks the certificate daily at 04:30 in the NAS time zone while Fluxer should run. **Stop Fluxer** turns this check off until the next start. Let's Encrypt no longer sends expiry emails, so this alert replaces them. Read the `traefik` container log when it appears.
+
+A successful scheduled upgrade sends no notification. Guided upgrades and restores send none either. Settings shows their result.
+
 ## Updates and removal
 
-A plugin update replaces the management code. **Start Fluxer** also upgrades known managed ingress files. It preserves custom ingress files and requests a manual merge. These actions preserve application keys and data.
+A plugin update replaces the management code. It waits up to 60 seconds for a running Fluxer operation. If the operation still runs, the update fails with "A Fluxer operation is running. Update the plugin after it finishes." The update removes plugin files that the new version no longer ships. It also removes older package archives from the boot device. The plugin supports Unraid 7 only. Unraid refuses to install it on Unraid 8.
+
+**Start Fluxer** also replaces a managed `compose.ingress.yml` from an earlier plugin version with the bundled file. It then recreates the Traefik and Cloudflare Tunnel containers. Application keys and data stay unchanged. Automatic start after a reboot does the same. The plugin does not support custom changes to `compose.ingress.yml`. A changed file stops **Start Fluxer** and automatic start until you replace it with the bundled copy. See [the ingress message](troubleshooting.md#start-reports-local-ingress-changes).
 
 CA Auto Update Applications can install a newer published plugin package when Fluxer is selected for plugin updates. Use **Upgrade Fluxer** or enable automatic upgrades to apply its bundled application release. Keep individual Fluxer containers out of scheduled Docker updates so the services stay on the same release. [CA plugin updater](https://github.com/Squidly271/ca.update.applications/blob/master/source/ca.update.applications/usr/local/emhttp/plugins/ca.update.applications/scripts/updateApplications.php#L62-L98)
 
-**Start Fluxer** enables automatic start after Docker starts. **Stop Fluxer** disables that behavior. Plugin removal keeps the containers and appdata. Stop Fluxer before removing its management plugin.
+**Start Fluxer** enables automatic start after Docker starts. **Stop Fluxer** disables that behavior. It gives each container 60 seconds to stop. While the array is stopped, the status says "Start the Unraid array to manage Fluxer. Its settings and data stay on the array." and the setup form is hidden.
+
+Plugin removal deletes the plugin files, its daily jobs, and its package archives on the boot device. It keeps the containers, settings, secrets, data, and backups. Stop Fluxer before removing its management plugin. To delete everything, see [Remove Fluxer completely](#remove-fluxer-completely).
 
 To replace a Cloudflare token, use **Save tokens** on **Settings > Fluxer**. Empty fields keep their saved values. Select **Start Fluxer** to apply a token change.
+
+### Change settings after setup
+
+**Settings > Fluxer** changes only the Cloudflare tokens after setup. Change other settings in `/mnt/user/appdata/fluxer/.env` with the Unraid terminal, for example with `nano`. Values can use single quotes, double quotes, or no quotes. If a setting appears twice, the last line counts.
+
+To change the NAS LAN address:
+
+1. Select **Stop Fluxer**.
+2. Set `FLUXER_NAS_IP` in `.env` to the new address.
+3. Change the router forwards for TCP 7881 and UDP 7882 to the new address.
+4. Select **Start Fluxer**. Start refuses an address that the NAS does not have.
+
+Backups made before the change keep the old address. **Restore backup** lists them as unavailable. See [manual restore](manual-deployment.md#restore-a-backup-by-hand).
+
+To change the certificate email, set `FLUXER_ACME_EMAIL` in `.env`. Then select **Start Fluxer**.
+
+Clients and links use the instance domain. Change it only before other people use the instance, unless Fluxer's operator documentation covers the change. To change it:
+
+1. Select **Stop Fluxer**.
+2. Set `FLUXER_DOMAIN` in `.env` to the new lowercase hostname.
+3. In Cloudflare, change the tunnel's public hostname and **Origin Server Name** to the new hostname. The DNS API token must cover the new domain.
+4. Select **Start Fluxer**. Traefik requests a certificate for the new hostname.
+
+### Remove Fluxer completely
+
+Plugin removal alone keeps all Fluxer data. To remove everything:
+
+1. Select **Stop Fluxer**.
+2. In the Unraid terminal, remove the containers, networks, and volume entries:
+
+   ```bash
+   cd /mnt/user/appdata/fluxer && docker compose down --volumes
+   ```
+
+   This command keeps the files in the project folder.
+3. Remove the plugin in **Plugins**.
+4. Delete the project folder and the backup folder. Both contain application keys, Cloudflare tokens, and data:
+
+   ```bash
+   rm -rf /mnt/user/appdata/fluxer /mnt/user/appdata/fluxer-upgrades
+   ```
+
+5. Delete the tunnel and the DNS API token in Cloudflare. Remove the router forwards for TCP 7881 and UDP 7882.
+
+Docker keeps the downloaded Fluxer images. List them with `docker image ls` and remove them with `docker image rm` if you need the space. A reboot clears `/var/log/fluxer-unraid.log` and `/var/local/fluxer-unraid`.
 
 ## Upgrade the Fluxer application
 
 New setups use Fluxer `2026.1114.195738`. The guided upgrade supports `2026.1102.205049` to `2026.1114.195738` with the managed Compose files and default data location. If you changed a managed file, added a Compose override, or changed the data path, use the manual procedure. [Manual deployment](manual-deployment.md#storage-and-updates)
 
-Keep a separate backup on another disk before the upgrade. Allow space for the local project copy and for the new container images.
+Keep a separate backup on another disk before the upgrade. The plugin also needs space for its local copy and for the new container images.
+
+Before Fluxer stops, the plugin checks the free space for the local copy. It needs the size of the project plus 10%, and at least 2 GiB more. For a `/mnt/user` path, it checks each pool or disk that holds `appdata/fluxer-upgrades` and uses the lowest free space. To measure the project, the plugin reads every file, so this check can take a while with many uploads.
+
+The guided upgrade is unavailable when the bundled release adds settings that the project's `.env` does not have. Settings then names those settings. Use the [manual upgrade guide](manual-deployment.md#storage-and-updates) for that release.
 
 1. In **Settings > Fluxer**, compare **Installed Fluxer release** with **Bundled Fluxer release** under **Application upgrade**.
 2. During a maintenance window, select **Upgrade Fluxer** and confirm the target release.
-3. Monitor progress on the Settings page. The plugin checks the new Compose configuration and downloads the images before it stops the services.
+3. Monitor progress on the Settings page. The plugin checks the new Compose configuration, downloads the images, and checks the free space before it stops the services. Fluxer can stay offline for about 10 minutes while the new release passes its health checks.
 4. After the upgrade finishes, check the service status. Services with health checks should report healthy. The `seaweedfs-init` service exits after success.
 5. Open Fluxer and test sign-in, message delivery, uploads, and a call.
 
-After stopping the services, the plugin saves a complete copy of the project under `/mnt/user/appdata/fluxer-upgrades`. **Deployment backup** shows the path. Only root can access the backup. It includes the database, uploads, application keys, Cloudflare tokens, and certificates.
+After stopping the services, the plugin saves a complete copy of the project under `/mnt/user/appdata/fluxer-upgrades`. **Deployment backup** shows the path once the copy is complete. Only root can access the backup. It includes the database, uploads, application keys, Cloudflare tokens, and certificates.
 
-The new release starts after the backup completes. If the upgrade fails or stops partway through, read the status before restarting. Use **Restore backup** to return to a saved project and its data.
+The new release starts after the backup completes. The plugin waits up to 600 seconds for the container health checks. After a successful upgrade, it removes the images that only the previous release used. A later restore of an older backup downloads them again.
+
+If an upgrade stops before it replaces the project files, the project still holds the original release. This includes a failed or interrupted backup copy. **Start Fluxer** and automatic start work again. If Fluxer had already stopped, the status ends with "Select Start Fluxer to resume the original release." After a power loss or crash, it says "The upgrade was interrupted before it replaced the project files. Select Start Fluxer to resume the original release, or retry the upgrade."
+
+If the upgrade fails after it changed the project files, Settings asks for recovery and blocks **Start Fluxer**. Use **Restore backup** with the backup from that upgrade. See the [recovery guide](manual-deployment.md#recover-from-an-upgrade).
+
+The next upgrade or restore deletes the temporary folders that an interrupted run left under `fluxer-upgrades`. It never deletes a complete backup or a preserved project.
 
 ### Enable automatic upgrades
 
@@ -179,26 +294,57 @@ Automatic upgrades are off by default.
 
 The plugin checks daily at 04:00 in the NAS time zone. It checks the Fluxer release bundled with the installed plugin package. If CA Auto Update Applications installs a package with a supported upgrade, Fluxer can apply it at the next scheduled check.
 
-The scheduled job uses the same checks and local backup as **Upgrade Fluxer**. It stops Fluxer while it copies the project and applies the new release. The job skips a stopped instance or one that needs recovery.
+The scheduled job uses the same checks and local backup as **Upgrade Fluxer**. It stops Fluxer while it copies the project and applies the new release.
 
-The job tries each bundled release once. **Last attempted release** shows the target of its last attempt. After a failed attempt, check the status and correct the reported error. Use **Upgrade Fluxer** to retry when it is available.
+The job skips a day without using its attempt when Fluxer is not ready for an upgrade. For example, Fluxer is stopped, recovery is pending, a service is not running, the project fails a check, or saved tokens are not yet applied. It also skips a project whose managed ingress file **Start Fluxer** has not yet updated. Each skip writes `Scheduled upgrade: Skipped` with the release and reason to `/var/log/fluxer-unraid.log`.
+
+**Last attempted release:** shows the target of the last failed or scheduled upgrade. The daily check does not retry that release, even after a failed **Upgrade Fluxer**. Correct the reported error, then select **Upgrade Fluxer** to retry. Unraid sends an alert when a scheduled upgrade fails. See [Logs and alerts](#logs-and-alerts).
 
 ## Restore an upgrade backup
 
 Use **Restore backup** in **Settings > Fluxer** for complete backups the plugin created with the default project and data layout. Use the manual procedure for a custom layout, external storage, or a backup kept elsewhere. [Manual recovery](manual-deployment.md#recover-from-an-upgrade)
 
-Allow space for a copy of the selected backup and for its container images.
+The restore copies the selected backup before Fluxer stops. It needs free space for the size of the backup plus 10%, and at least 2 GiB more. The free space check works like the upgrade check. Allow space for the container images too.
 
-1. Under **Restore from backup**, select a **Backup** by its Fluxer release and UTC time.
+1. Under **Restore from backup**, select a **Backup** by its Fluxer release and time. The list shows times in the time zone of your browser. Point at an entry to see the UTC time.
 2. During a maintenance window, select **Restore backup** and confirm your selection.
-3. Wait for the restore to finish. The plugin copies and checks the backup and downloads images before it stops Fluxer. It starts the restored release and waits for container health checks.
+3. Wait for the restore to finish. The plugin copies and checks the backup and downloads images before it stops Fluxer. It starts the restored release and waits up to 600 seconds for container health checks.
 4. Check the installed release and open Fluxer. Test sign-in, message delivery, uploads, and a call.
-
-If the current project exists, the plugin moves it to a private `displaced-XXXXXX/project` folder under `/mnt/user/appdata/fluxer-upgrades`. **Previous project** shows its path. The restored instance contains only the data from the selected backup. Messages, uploads, and settings changes made after that time are absent from the restored instance.
 
 The restore turns automatic upgrades off before it replaces the project. After you check the restored instance, enable automatic upgrades again if you want future scheduled updates.
 
-If the restore fails, read the status and correct the reported error. Select **Restore backup** again with the same or another backup. If a restore is unavailable, use the manual recovery guide.
+The restored project uses the ingress file from the backup. The next **Start Fluxer** replaces it with the bundled file.
+
+The list shows each backup that the plugin can read. Some backups cannot be selected:
+
+- A backup whose saved LAN address is not on this NAS shows "This backup uses the LAN address *address*. This NAS does not have that address. Use the manual restore guide." The plugin never changes the restored settings. See [manual restore](manual-deployment.md#restore-a-backup-by-hand).
+- If no backup can start on this NAS, the card says "No backup can start on this NAS. The list shows the reason for each backup."
+- If the project folder or the `fluxer-upgrades` folder is a separate file system, such as a ZFS dataset, the restore cannot move it. Use the [manual restore](manual-deployment.md#restore-a-backup-by-hand) steps.
+- Backups need safe permissions. See [Upgrade, restore, or backup problems](troubleshooting.md#upgrade-restore-or-backup-problems).
+
+### Preserved projects
+
+If the current project exists, the restore moves it to a private `displaced-XXXXXX/project` folder under `/mnt/user/appdata/fluxer-upgrades`. **Preserved projects** lists every such folder with its time and origin:
+
+| Origin | Meaning |
+| --- | --- |
+| In use before the restore of *backup* | The live project before a normal restore. It holds data written after the backup. |
+| Failed restore of *backup*, replaced by the restore of *backup* | A restore that failed after it changed the project. |
+| Failed upgrade, replaced by the restore of *backup* | An upgrade that failed after it changed the project. |
+| Project that needed recovery, replaced by the restore of *backup* | A project that an earlier plugin version marked for recovery. |
+| Moved aside by an earlier restore | A folder from an earlier plugin version without a record. |
+
+Each folder holds its record in `.fluxer-preserved.json`. Fluxer never deletes these folders. The restored instance contains only the data from the selected backup. Messages, uploads, and settings changes made after that time stay in the preserved project. Delete a folder yourself when you no longer need its data.
+
+### When a restore fails
+
+If the restore stops before it changes the project, the original project stays in place. **Start Fluxer** works again. If Fluxer had already stopped, the status ends with "Select Start Fluxer to resume the original project." After a power loss or crash, it says "The restore was interrupted before it changed the project. Select Start Fluxer to resume the original project, or retry the restore."
+
+A restore that you start while an earlier upgrade or restore needs recovery leaves that recovery in place when it stops early. Retry the restore with a complete backup.
+
+If the restore fails after it changed the project, Settings asks for recovery and blocks **Start Fluxer**. The status ends with "Check the preserved project and retry with a complete backup." Correct the reported error. Select **Restore backup** again with the same or another backup. The **Application upgrade** card then says "A restore needs recovery. See Restore from backup."
+
+If the status adds "Some Fluxer containers may still run. Stop them in the Docker tab.", stop those containers before you retry. If a restore is unavailable, use the [recovery guide](manual-deployment.md#recover-from-an-upgrade).
 
 ## Set a backup retention period
 
@@ -208,4 +354,18 @@ If the restore fails, read the status and correct the reported error. Select **R
 
 The default is 0, which keeps all backups. With a positive period, Unraid checks for expired backups at 04:15 in the NAS time zone. Saving the setting schedules no immediate deletion.
 
-Cleanup only considers backups this version or a later version of the plugin marks complete. It keeps the newest eligible backup at any age. It also keeps legacy backups, incomplete copies, and previous projects preserved by a restore. Cleanup waits while an upgrade or restore runs or needs recovery.
+Cleanup only considers backups this version or a later version of the plugin marks complete. It always keeps the most recent backup, even when a wrong NAS clock makes it look older. It also keeps legacy backups, incomplete copies, and projects preserved by a restore.
+
+Cleanup skips that day's run while another Fluxer operation runs or an upgrade or restore needs recovery. It also skips the run when the backup folder has unsafe permissions, or when a backup has a creation time more than one day in the future. Check the NAS clock in that case. Cleanup writes each removed backup and each skipped run to `/var/log/fluxer-unraid.log`. If it cannot remove an expired backup, Unraid sends an alert.
+
+### Free backup space
+
+Each backup is a full copy of the project and its data, about the size of `/mnt/user/appdata/fluxer`. With a retention period of 0, the plugin keeps every backup. Backups and preserved projects share the `appdata` pool with other containers.
+
+To free space by hand:
+
+- Set a retention period, or delete an old `backup-XXXXXX` folder under `/mnt/user/appdata/fluxer-upgrades`. Keep the newest backup.
+- After you check a restored instance, delete the `displaced-XXXXXX` folder that holds the project you no longer need.
+- Delete nothing while `/mnt/user/appdata/fluxer-upgrades/pending` exists. That file means an upgrade or restore needs recovery.
+
+For example, `rm -rf /mnt/user/appdata/fluxer-upgrades/backup-AbC123` deletes one backup. The next upgrade or restore deletes leftover temporary folders by itself.

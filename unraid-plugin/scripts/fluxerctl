@@ -213,8 +213,9 @@ check_managed_ingress() {
   [[ -f "$current" && ! -L "$current" ]] || fail 'The ingress file is missing or uses a symbolic link. Restore compose.ingress.yml before you start Fluxer.'
   cmp -s -- "$bundled" "$current" && return 0
   digest=$(sha256sum -- "$current") || fail 'Cannot check the ingress file.'
+  # Start accepts only the bundled file or a listed earlier one. A merged file is still a local change.
   managed_ingress_known "${digest%% *}" ||
-    fail 'The ingress file has local changes. Merge the bundled compose.ingress.yml before you start Fluxer.'
+    fail "The ingress file has local changes. Back up compose.ingress.yml, replace it with the bundled copy at $bundled, then start Fluxer."
 }
 update_managed_ingress() {
   local bundled current temporary

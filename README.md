@@ -17,27 +17,25 @@ Run the official Fluxer Compose bundle through a native **Settings > Fluxer** pa
 
 3. Follow the [installation guide](docs/installation.md) for Cloudflare credentials, the HTTPS route, voice ports, and first administrator setup.
 
-Community Applications submission is pending manual review. Approval and an Apps listing are not confirmed. The plugin install URL remains available during review.
+The beta was submitted to Community Applications on November 3, 2026. This repository records no Apps approval. Install the beta from the plugin URL above. The [GitHub releases](https://github.com/mvandenbulcke/fluxer-unraid/releases) page shows the current version.
 
 ## Requirements
 
-Use Unraid 7, Docker Engine 25 or newer, and Docker Compose 2.24.4 or newer. Allow at least 2 CPU cores, 4 GB of memory, and 20 GB of disk space. Uploads need more space. See [Fluxer's host requirements](https://fluxer.com/selfhost).
+Use Unraid 7, Docker Engine 25 or newer, and Docker Compose 2.24.4 or newer. Allow at least 2 CPU cores, 4 GB of memory, and 20 GB of disk space. Uploads and local backups need more space. See [Fluxer's host requirements](https://fluxer.com/selfhost).
 
 You need a Cloudflare-managed hostname and a public WAN address for direct calls. The [installation guide](docs/installation.md) covers appdata on an SSD or NVMe pool. The [manual guide](docs/manual-deployment.md#vpn-routing-and-certificates) covers outbound VPN routing.
 
 ## Test status
 
-The beta `2026.11.03.6` management update installed on Unraid 7.3.4. The Settings page and 21 container health checks passed. The application runtime remains unchanged from the deployment tested with beta `2026.11.03.5`.
+Beta `2026.11.03.6` passed its Settings page and container health checks on Unraid 7.3.4 with Fluxer `2026.1102.205049`. Public web checks passed, and the operator reports working voice and video. Text chat and certificate renewal through a VPN alone still need tests.
 
-HTTP and browser checks passed for the public setup wizard, instance discovery, API health, app readiness, and the Gateway WebSocket handshake.
+The guided upgrade, restore, backup retention, and automatic upgrades from the 2026.11.15.x betas are not yet tested on Unraid. Neither are the changes listed under **Unreleased** in the [changelog](CHANGELOG.md). The [test record](docs/manual-deployment.md#checks) lists each check and its result.
 
-The operator reports working voice and video. Text chat needs another test because the operator reported a possible desktop delay. Certificate renewal through the VPN alone remains untested. See the [test notes](docs/manual-deployment.md#checks).
+## Upgrades, backups, and restore
 
-The deployment tested above ran Fluxer `2026.1102.205049`. The new bundle uses Fluxer `2026.1114.195738`. [Bundle source and checksum](UPSTREAM.json)
+The plugin bundles Fluxer `2026.1114.195738`. [Bundle source and checksum](UPSTREAM.json). **Upgrade Fluxer** in **Settings > Fluxer** supports one release pair, `2026.1102.205049` to `2026.1114.195738`. It downloads the new release before downtime and saves a local backup before it changes any files. Use the manual procedure for other release pairs or custom deployments. [Upgrade instructions](docs/installation.md#upgrade-the-fluxer-application)
 
-## Upgrade Fluxer
-
-The upgrade flow in **Settings > Fluxer** supports one release pair, `2026.1102.205049` to `2026.1114.195738`. It prepares the new release before downtime and backs up the project before changing its files. Use the manual procedure for other release pairs or custom deployments. [Upgrade instructions](docs/installation.md#upgrade-the-fluxer-application)
+Each upgrade backup can be restored from the same page. Optional settings remove old backups and apply supported upgrades at night. See [Restore a backup](docs/installation.md#restore-an-upgrade-backup), [Backup retention](docs/installation.md#set-a-backup-retention-period), and [Automatic upgrades](docs/installation.md#enable-automatic-upgrades).
 
 ## Support and development
 

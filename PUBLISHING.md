@@ -4,42 +4,45 @@ Unraid® is a registered trademark of Lime Technology, Inc. This application is 
 
 The public source repository is [mvandenbulcke/fluxer-unraid](https://github.com/mvandenbulcke/fluxer-unraid). This unofficial beta plugin supports Unraid 7 only.
 
-Community Applications received the submission on November 3, 2026. Its status is **submitted**, pending manual review. The repository has no approved Apps listing yet. GitHub releases distribute the beta through **Plugins > Install Plugin**. A GitHub release does not create an Unraid Apps entry.
-
-Beta `2026.11.03.5` installed on Unraid 7.3.4. The Settings page and 21 container health checks passed. The public HTTPS setup wizard loads. Instance discovery, API health, app readiness, and the Gateway WebSocket handshake passed. The operator reported successful voice and video calls. Text chat remains unconfirmed after a possible desktop delay. Certificate renewal through the VPN alone remains untested.
+Community Applications received the submission on November 3, 2026. This repository records no Apps approval. Check the submission portal for its current status. GitHub releases distribute the beta through **Plugins > Install Plugin**. A GitHub release does not create an Unraid Apps entry.
 
 ## Package version
 
-Beta `2026.11.03.6` is public. It adds documentation, package checks, and catalog metadata. [CHANGELOG.md](CHANGELOG.md) records those changes. It keeps the runtime behavior from beta `2026.11.03.5`. The management update installed on Unraid 7.3.4. Its Settings page and 21 container health checks passed. Release builds and Apps submission use the steps below. The GitHub release page records the current public version.
+The [GitHub release page](https://github.com/mvandenbulcke/fluxer-unraid/releases) records the current public version. [CHANGELOG.md](CHANGELOG.md) records the changes in each version, and the **Unreleased** section holds changes for the next one. The [test record](docs/manual-deployment.md#checks) lists what was tested on Unraid and what was not. Update that record, not this guide, after each Unraid test. Release builds and Apps submission use the steps below.
 
 ## Prepare a Fluxer upgrade
 
 1. Get the target Compose archive from Fluxer. Check its SHA256 against the release asset metadata.
 2. Update the upstream deployment files and `UPSTREAM.json`. Keep the local overrides separate.
-3. In `unraid-plugin/upgrade.tsv`, put the source and target releases on the first line, separated by a tab.
-4. List each deployment path, source SHA256, and target SHA256, separated by tabs. Use the files from the shipped source release to get its checksums.
-5. Test the upgrade and backup recovery on a separate Unraid system before publishing.
+3. Compare the active `KEY=` lines of the source and target `.env.example`. Add each new secret to the generator in `setup.sh`, so new setups get a value. The guided and scheduled upgrades refuse a release that adds settings an existing `.env` lacks. Document the manual steps for those settings.
+4. In `unraid-plugin/upgrade.tsv`, put the source and target releases on the first line, separated by a tab.
+5. List each deployment path, source SHA256, and target SHA256, separated by tabs. Use the files from the shipped source release to get its checksums.
+6. Test the upgrade and backup recovery on a separate Unraid system before publishing. Record the result in the [test record](docs/manual-deployment.md#checks).
 
 The builder checks the target files against the manifest. The guided upgrade checks the installed files before it stops the stack. If the layout or source release needs manual steps, document those steps before publishing.
 
 ## Change the managed ingress file
 
-The plugin manages `compose.ingress.yml` in each project. **Start Fluxer** replaces a project file whose SHA256 is in `unraid-plugin/managed-ingress.txt` with the bundled file. It stops for a manual merge on any other change. The guided upgrade accepts the source file, a listed file, or the bundled file. If a listed file has another Compose layout, the upgrade asks for **Start Fluxer** first.
+The plugin manages `compose.ingress.yml` in each project. **Start Fluxer** replaces a project file whose SHA256 is in `unraid-plugin/managed-ingress.txt` with the bundled file. It refuses any other changed file and names the bundled copy to install instead. A merged file counts as a change. The guided upgrade accepts the source file, a listed file, or the bundled file. If a listed file has another Compose layout, the upgrade asks for **Start Fluxer** first. The scheduled upgrade skips the project until **Start Fluxer** updates it.
 
 1. Before you change `compose.ingress.yml`, add the SHA256 of the shipped file to `unraid-plugin/managed-ingress.txt`. Put one checksum on each line.
 2. In `unraid-plugin/upgrade.tsv`, keep the shipped checksum as the source and use the new file for the target. The builder fails when the source checksum is missing from the managed list.
 3. Run the package tests. They check every committed version of `compose.ingress.yml` against the list.
 
+### Update the proxy images
+
+`compose.ingress.yml` pins the Traefik and cloudflared images by tag and digest, such as `traefik:v3.7.17@sha256:...`. Update both parts together, by hand. Use the multi-architecture index digest from the registry. `docker buildx imagetools inspect traefik:v3.7.17` shows it. A new pin changes `compose.ingress.yml`, so follow the steps above as well.
+
 ## Beta release
 
-1. Add the matching `## YYYY.MM.DD.N` section to [CHANGELOG.md](CHANGELOG.md) before a release build or tag. Set `DEFAULT_VERSION` in `tools/build-unraid-plugin.py` to the same version.
+1. Rename the `## Unreleased` section in [CHANGELOG.md](CHANGELOG.md) to the matching `## YYYY.MM.DD.N` before a release build or tag. Set `DEFAULT_VERSION` in `tools/build-unraid-plugin.py` to the same version. A package test checks that `DEFAULT_VERSION` matches the newest version section. State in the section which changes are not yet tested on Unraid.
 2. Run the checks in [CONTRIBUTING.md](CONTRIBUTING.md) for the final commit. Use the intended version for the package build:
 
    ```text
    python3 tools/build-unraid-plugin.py --version YYYY.MM.DD.N --repository mvandenbulcke/fluxer-unraid
    ```
 
-   Replace `YYYY.MM.DD.N` with a new version, with `N` from 1 to 9. Unraid compares plugin versions as text, so `2026.11.03.10` would sort before `2026.11.03.9`. Use the next date for more releases.
+   Replace `YYYY.MM.DD.N` with a new version, with `N` from 1 to 9. Unraid compares plugin versions as text, so `2026.11.03.10` would sort before `2026.11.03.9`. Use the next date for more releases. Add `--since` with the latest published version to include the notes of every later version, as the release workflow does.
 3. Complete the package review below.
 4. Push the tested commit to `main`. Then push a new `vYYYY.MM.DD.N` tag for that commit. The version must match the package build and changelog entry.
 5. Download the release artifacts. Check their SHA256 checksums before installation.
@@ -57,8 +60,9 @@ GitHub excludes prereleases from this URL. Beta releases therefore use the regul
 - [ ] Archive paths remain inside `/usr/local/emhttp/plugins/fluxer`. Scripts are executable, and the package contains no instance data or credentials.
 - [ ] The manifest version, archive URL, SHA256 checksum, supported Unraid version, and project links match the release.
 - [ ] A separate Unraid 7 test system passes installation, plugin update, start, stop, Docker restart, and plugin removal checks.
-- [ ] The update preserves application keys, tokens, and data. Custom ingress files remain unchanged, and the controller requests a manual merge.
-- [ ] Test notes record public HTTPS checks, authenticated chat, voice, video, and certificate renewal results, including any incomplete checks.
+- [ ] The update preserves application keys, tokens, and data. Custom ingress files remain unchanged, and **Start Fluxer** names the bundled file to install instead.
+- [ ] A test on Unraid covers the guided upgrade, restore, backup retention, and the scheduled upgrade for the release, or the test record marks them as not tested.
+- [ ] The [test record](docs/manual-deployment.md#checks) records public HTTPS checks, authenticated chat, voice, video, and certificate renewal results, including any incomplete checks.
 
 Keep the beta label while tests remain incomplete. Record operator reports separately from checks that a maintainer completes.
 
