@@ -32,6 +32,8 @@ LEGACY_INGRESS = gzip.decompress(base64.b64decode(
 
 class UnraidControllerTests(unittest.TestCase):
     def setUp(self):
+        # Like a root shell on Unraid. The controller refuses project files that other users can change.
+        self.addCleanup(os.umask, os.umask(0o022))
         self.temp = tempfile.TemporaryDirectory(prefix="fluxer-plugin-test-")
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name).resolve()
@@ -282,6 +284,130 @@ if args: sys.exit(subprocess.run(args).returncode)
         self.assertNotEqual(self.call("start").returncode, 0)
         self.assertTrue(ingress.is_symlink())
         self.assertEqual(outside.read_bytes(), original)
+        self.assertNotIn("compose up", self.docker_log())
+
+    def fix_command(self, message):
+        """Return the permission fix that the controller prints after 'then retry: '."""
+        self.assertIn("Other users can read or change files in the Fluxer project folder.", message)
+        return message.split("then retry: ", 1)[1].strip()
+
+    def test_start_rejects_project_folder_writable_by_other_users(self):
+        self.prepare()
+        self.tokens()
+        ran = self.base / "start-ran"
+        (self.project / "start.sh").write_text(f"#!/bin/bash\ntouch {str(ran)!r}\n")
+        (self.project / ".unraid-autostart").touch()
+        self.project.chmod(0o777)
+        for action in ("check", "start", "autostart"):
+            with self.subTest(action=action):
+                result = self.call(action)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"then retry: cd {self.project} && find . -path './data/*' -prune", result.stderr)
+                self.assertIn("&& chmod -R go-rwx .env secrets", result.stderr)
+        self.assertFalse(ran.exists())
+        self.assertNotIn("compose up", self.docker_log())
+
+        fix = subprocess.run(["bash", "-c", self.fix_command(self.call("check").stderr)], capture_output=True, text=True)
+        self.assertEqual(fix.returncode, 0, fix.stderr)
+        self.assertEqual(self.project.stat().st_mode & 0o777, 0o755)
+        result = self.call("check")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_check_rejects_group_or_world_readable_env_or_secrets(self):
+        self.prepare()
+        self.tokens()
+        for name, mode in ((".env", 0o640), ("secrets", 0o701), ("secrets/cloudflare-dns-token", 0o604), ("compose.ingress.yml", 0o620)):
+            with self.subTest(path=name):
+                path = self.project / name
+                original = path.stat().st_mode & 0o777
+                path.chmod(mode)
+                result = self.call("check")
+                self.assertNotEqual(result.returncode, 0)
+                self.fix_command(result.stderr)
+                path.chmod(original)
+                result = self.call("check")
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_check_accepts_container_data_but_not_an_open_data_folder(self):
+        self.prepare()
+        self.tokens()
+        database = self.project / "data/postgres-data"
+        database.chmod(0o777)
+        (database / "PG_VERSION").write_text("16\n")
+        (database / "PG_VERSION").chmod(0o666)
+        (database / "pg_wal").symlink_to(self.base)
+        if os.geteuid() == 0:
+            os.chown(database, 70, 70)
+        result = self.call("check")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (self.project / "data").chmod(0o777)
+        self.assertNotEqual(self.call("start").returncode, 0)
+        self.assertNotIn("compose up", self.docker_log())
+
+    @unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() == 0, "Only root can give a file to another user.")
+    def test_check_rejects_project_files_owned_by_another_user(self):
+        self.prepare()
+        self.tokens()
+        os.chown(self.project / "start.sh", 65534, 65534)
+        result = self.call("start")
+        self.assertNotEqual(result.returncode, 0)
+        self.fix_command(result.stderr)
+        self.assertNotIn("compose up", self.docker_log())
+
+    def test_planted_autostart_link_cannot_truncate_another_file(self):
+        self.prepare()
+        self.tokens()
+        victim = self.base / "victim"
+        victim.write_text("keep this file")
+        victim.chmod(0o644)
+        (self.project / ".unraid-autostart").symlink_to(victim)
+        for action in ("check", "start"):
+            with self.subTest(action=action):
+                result = self.call(action)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"contains a symbolic link: {self.project}/.unraid-autostart.", result.stderr)
+        self.assertEqual(victim.read_text(), "keep this file")
+        self.assertEqual(victim.stat().st_mode & 0o777, 0o644)
+        self.assertNotIn("compose up", self.docker_log())
+
+    def test_prepare_rejects_existing_folder_writable_by_others(self):
+        self.project.mkdir(parents=True)
+        planted = self.project / "start.sh"
+        planted.write_text("#!/bin/bash\necho planted\n")
+        self.project.chmod(0o777)
+        result = self.call("prepare", "chat.example.com", "admin@example.com", "192.168.1.10")
+        self.assertNotEqual(result.returncode, 0)
+        self.fix_command(result.stderr)
+        self.assertFalse((self.project / ".env").exists())
+        self.assertEqual(planted.read_text(), "#!/bin/bash\necho planted\n")
+        self.assertEqual(self.project.stat().st_mode & 0o777, 0o777)
+
+    def test_prepare_makes_an_empty_open_folder_private(self):
+        self.project.mkdir(parents=True)
+        self.project.chmod(0o777)
+        self.prepare()
+        self.assertEqual(self.project.stat().st_mode & 0o777, 0o700)
+        self.tokens()
+        result = self.call("check")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_prepare_and_start_reject_a_symlinked_project_folder(self):
+        real = self.base / "real-fluxer"
+        real.mkdir(mode=0o700)
+        self.project.parent.mkdir(parents=True)
+        self.project.symlink_to(real)
+        result = self.call("prepare", "chat.example.com", "admin@example.com", "192.168.1.10")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("must be a folder, not a symbolic link", result.stderr)
+        self.assertEqual(list(real.iterdir()), [])
+
+        self.env["FLUXER_PROJECT_DIR"] = str(real)
+        self.prepare()
+        self.tokens()
+        self.env["FLUXER_PROJECT_DIR"] = str(self.project)
+        result = self.call("start")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("must be a folder, not a symbolic link", result.stderr)
         self.assertNotIn("compose up", self.docker_log())
 
     def test_symlink_bundle_prevents_start(self):

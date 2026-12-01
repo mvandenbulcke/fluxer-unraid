@@ -20,7 +20,7 @@ Unraid® is a registered trademark of Lime Technology, Inc. This application is 
 
 Open **Settings > Fluxer** and select **Refresh status**. For one container, open **Docker**, select its icon, then select **Logs**.
 
-For local command checks, open your Unraid web interface and select **Terminal** in the toolbar. [This example NAS link](http://192.168.1.10) uses a placeholder address. Replace it with your NAS LAN address.
+For local command checks, open the Unraid web interface at your NAS LAN address, such as `http://192.168.1.10`. Select **Terminal** in the toolbar.
 
 These commands read the controller status and recent log entries:
 
