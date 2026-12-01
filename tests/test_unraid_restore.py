@@ -51,6 +51,10 @@ if running_check or (stop and args[0] == 'stop') or (
                 identity += '|' + owner
             print(identity)
         sys.exit(0)
+    if stop and os.environ.get('FAKE_KILL_AT_STOP') == '1':
+        os.closerange(3, 256)
+        os.kill(os.getppid(), signal.SIGKILL)
+        sys.exit(1)
     if stop:
         sys.exit(0)
     if start:
@@ -183,7 +187,11 @@ class UnraidRestoreTests(UnraidUpgradeFixture, unittest.TestCase):
         self.assertEqual(pull[pull.index("--policy") + 1], "missing")
         up = next(command for command in self.docker_commands() if "up" in command)
         self.assertEqual(up[up.index("--pull") + 1], "never")
+        self.assertEqual(up[up.index("--wait-timeout") + 1], "600")
         self.assertIn("--force-recreate", up)
+        stop = next(command for command in self.docker_commands() if command[0] == "stop")
+        self.assertEqual(stop[:3], ["stop", "--time", "60"])
+        self.assertEqual(set(self.sync_calls()), {"0"})
 
         expected_active = {**old_files, USER_DATA: b"two old messages\nrestored DB boot record"}
         self.assert_files(self.project, expected_active)
@@ -332,6 +340,72 @@ class UnraidRestoreTests(UnraidUpgradeFixture, unittest.TestCase):
         self.assertEqual(self.files_under(self.project), old_files)
         self.assertEqual(self.files_under(old_backup), old_files)
         self.assertEqual(self.files_under(preserved), current_files)
+        self.assertFalse((self.backups / "pending").exists())
+
+    def test_kill_while_stopping_containers_allows_start_of_original_project(self):
+        old_backup = self.active_and_old_backup()
+        old_files = self.files_under(old_backup)
+        current_files = self.files_under(self.project)
+        self.env["FAKE_KILL_AT_STOP"] = "1"
+
+        self.assertEqual(self.restore().returncode, -9)
+        self.assertIn("stop", self.upgrade_commands())
+        self.assertNotIn("up", self.upgrade_commands())
+        self.assertFalse((self.backups / "pending").exists())
+        self.assertEqual(self.files_under(self.project), current_files)
+        self.assertEqual(self.files_under(old_backup), old_files)
+        state = self.restore_info()
+        self.assertEqual(state["state"], "failed")
+        self.assertNotEqual(state["phase"], "recovery")
+        self.assertIn("Select Start Fluxer", state["message"])
+        del self.env["FAKE_KILL_AT_STOP"]
+        start = self.call("start")
+        self.assertEqual(start.returncode, 0, start.stderr)
+        self.assertIn("up", self.upgrade_commands())
+
+    def test_autostart_stops_containers_docker_restarted_during_recovery(self):
+        self.active_and_old_backup()
+        self.env["FAKE_HEALTH_FAIL"] = "1"
+        self.assertNotEqual(self.restore().returncode, 0)
+        self.assertTrue((self.backups / "pending").exists())
+        online = Path(self.env["FAKE_PROJECT_ONLINE"])
+
+        online.touch()
+        self.env["FAKE_RUNNING_OWNER"] = str(self.base / "unrelated-project")
+        self.docker_log.unlink()
+        self.assertNotEqual(self.call("autostart").returncode, 0)
+        self.assertTrue(online.exists())
+        self.assertNotIn("stop", self.upgrade_commands())
+
+        del self.env["FAKE_RUNNING_OWNER"]
+        result = self.call("autostart")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Stopped the Fluxer containers", result.stdout)
+        self.assertFalse(online.exists())
+        self.assertIn(["stop", "--time", "60", "0123456789ab"], self.docker_commands())
+        self.assertNotIn("up", self.upgrade_commands())
+        self.assertTrue((self.backups / "pending").exists())
+
+    def test_insufficient_space_fails_before_staging_the_backup(self):
+        old_backup = self.active_and_old_backup()
+        current_files = self.files_under(self.project)
+        self.env["FAKE_FREE_KIB"] = str(1024 * 1024)
+        result = self.restore()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("The restore copy needs about 3 GiB of free space. Only 1 GiB is free.", result.stderr)
+        self.assertEqual(self.upgrade_commands(), [])
+        self.assertEqual(list(self.backups.glob(".restore-stage-*")), [])
+        self.assertEqual(self.files_under(self.project), current_files)
+        self.assertTrue(old_backup.is_dir())
+        self.assertEqual(self.restore_info()["state"], "failed")
+
+    def test_restore_accepts_symlinked_appdata_parent(self):
+        self.relocate_appdata(self.base / "pool" / "appdata", self.base / "user" / "appdata")
+        old_backup = self.active_and_old_backup()
+        old_files = self.files_under(old_backup)
+        result = self.restore()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.files_under(self.project), old_files)
         self.assertFalse((self.backups / "pending").exists())
 
 

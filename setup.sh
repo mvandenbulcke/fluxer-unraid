@@ -5,7 +5,7 @@ umask 077
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 
 if [[ $# != 3 ]]; then
-  fail 'Usage: bash setup.sh chat.example.com admin@example.com 192.168.30.10'
+  fail 'Usage: bash setup.sh chat.example.com admin@example.com 192.168.1.10'
 fi
 
 domain=$1

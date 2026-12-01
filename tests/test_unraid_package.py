@@ -2,6 +2,7 @@ import gzip
 import hashlib
 import os
 from pathlib import Path, PurePosixPath
+import re
 import subprocess
 import sys
 import tarfile
@@ -266,6 +267,26 @@ class UnraidPackageTests(unittest.TestCase):
                     while path.parent != self.source / "unraid-plugin":
                         path = path.parent
                         path.rmdir()
+
+    def test_shipped_scripts_return_explicit_status_values(self):
+        # Bash 5.2 gives a bare return the status from before a trap. Cleanup traps call these functions.
+        bare_return = re.compile(r"(?:^|[;&|{(]|\bthen|\belse|\bdo)\s*return\s*(?:$|[;&|)}])")
+        scripts = [*sorted((ROOT / "unraid-plugin/scripts").iterdir()), ROOT / "unraid-plugin/event/docker_started",
+                   ROOT / "setup.sh", ROOT / "set-tokens.sh", ROOT / "start.sh"]
+        for script in scripts:
+            for number, line in enumerate(script.read_text().splitlines(), 1):
+                code = line.split("#", 1)[0] if line.lstrip().startswith("#") else line
+                with self.subTest(script=script.name, line=number):
+                    self.assertIsNone(bare_return.search(code), line)
+
+    def test_maintenance_jobs_append_to_the_private_log(self):
+        jobs = [line for line in (ROOT / "unraid-plugin/backup-retention.cron").read_text().splitlines()
+                if line and not line.startswith("#")]
+        self.assertEqual(len(jobs), 2)
+        for job in jobs:
+            with self.subTest(job=job):
+                self.assertIn(" umask 077; /usr/local/emhttp/plugins/fluxer/scripts/fluxerctl ", job)
+                self.assertTrue(job.endswith(" >> /var/log/fluxer-unraid.log 2>&1 < /dev/null"), job)
 
     def test_generated_installer_and_remove_scripts_have_valid_bash_syntax(self):
         self.build_successfully()

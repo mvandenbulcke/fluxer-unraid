@@ -16,7 +16,7 @@ Markdown="false"
     <table class="unraid"><thead><tr><td>Set up Fluxer</td></tr></thead></table>
     <dl><dt><label for="fluxer-domain">Instance domain:</label></dt><dd><input id="fluxer-domain" name="domain" type="text" placeholder="chat.example.com" maxlength="253" required autocomplete="off" autocapitalize="none" spellcheck="false"></dd></dl>
     <dl><dt><label for="fluxer-email">Certificate email:</label></dt><dd><input id="fluxer-email" name="email" type="email" placeholder="admin@example.com" maxlength="254" required autocomplete="off" autocapitalize="none" spellcheck="false"></dd></dl>
-    <dl><dt><label for="fluxer-nas-ip">NAS LAN address:</label></dt><dd><input id="fluxer-nas-ip" name="nas_ip" type="text" placeholder="192.168.30.10" maxlength="15" required inputmode="decimal"><p>Use the NAS address on your local area network (LAN), such as 192.168.30.10.</p></dd></dl>
+    <dl><dt><label for="fluxer-nas-ip">NAS LAN address:</label></dt><dd><input id="fluxer-nas-ip" name="nas_ip" type="text" placeholder="192.168.1.10" maxlength="15" required inputmode="decimal"><p>Use the NAS address on your local area network (LAN), such as 192.168.1.10.</p></dd></dl>
     <dl><dt><label for="fluxer-dns-token">Cloudflare DNS token:</label></dt><dd><input id="fluxer-dns-token" name="dns_token" type="password" maxlength="8192" required autocomplete="new-password" spellcheck="false"><p>Use the DNS token for your domain with Zone DNS Edit and Zone Read access.</p></dd></dl>
     <dl><dt><label for="fluxer-tunnel-token">Cloudflare Tunnel token:</label></dt><dd><input id="fluxer-tunnel-token" name="tunnel_token" type="password" maxlength="8192" required autocomplete="new-password" spellcheck="false"><p>Use the token from your Cloudflare Tunnel connector.</p></dd></dl>
     <dl><dt></dt><dd><input id="fluxer-save" type="submit" value="Save setup" data-fluxer-action disabled></dd></dl>
@@ -64,6 +64,7 @@ Markdown="false"
       <p>Automatic upgrades are off by default. Fluxer checks for a supported upgrade to the bundled release every day at 04:00 NAS time.</p>
       <p>The upgrade saves a local backup. Fluxer is offline during the upgrade.</p>
       <p>The check skips stopped instances and instances that need recovery. A manual restore turns this setting off.</p>
+      <p>The check does not retry a release after a failed upgrade. Select Upgrade Fluxer to retry it. Unraid notifies you when a scheduled upgrade fails.</p>
     </dd></dl>
     <dl><dt>Last attempted release</dt><dd><code id="fluxer-auto-upgrade-attempt"></code></dd></dl>
     <dl><dt></dt><dd><input id="fluxer-auto-upgrade-save" type="submit" value="Save automatic upgrades" data-fluxer-action disabled></dd></dl>

@@ -30,7 +30,7 @@ Fluxer publishes its [host requirements](https://fluxer.com/selfhost) and [Compo
 
    ```bash
    cd /mnt/user/appdata/fluxer
-   bash setup.sh chat.example.com admin@example.com 192.168.30.10
+   bash setup.sh chat.example.com admin@example.com 192.168.1.10
    ```
 
    Setup creates `.env`, empty token files, and data folders. It creates the application secrets once. It refuses to replace an existing `.env` file. The default data path is `/mnt/user/appdata/fluxer/data`.
@@ -70,8 +70,8 @@ Create these router port forwards:
 
 | WAN port | Protocol | Forward address | Forward port |
 | --- | --- | --- | --- |
-| 7881 | TCP | `192.168.30.10` | 7881 |
-| 7882 | UDP | `192.168.30.10` | 7882 |
+| 7881 | TCP | `192.168.1.10` | 7881 |
+| 7882 | UDP | `192.168.1.10` | 7882 |
 
 Use your actual NAS LAN address. Keep each external and internal port the same. UniFi documents [port forwarding](https://help.ui.com/hc/en-us/articles/235723207-UniFi-Gateway-Port-Forwarding). Test a call from a separate internet connection after the forwards are active.
 

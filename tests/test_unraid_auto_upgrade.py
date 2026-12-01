@@ -135,6 +135,83 @@ class UnraidAutomaticUpgradeTests(UnraidUpgradeFixture, unittest.TestCase):
         self.success("auto_upgrade_run")
         self.assertEqual(self.upgrade_commands().count("up"), runs)
 
+    def notifications(self):
+        path = self.base / "notify.log"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def install_notify(self):
+        self.write_executable(
+            Path(self.env["FLUXER_NOTIFY_SCRIPT"]),
+            "#!/usr/bin/env python3\nimport json, os, sys\n"
+            f"open({str(self.base / 'notify.log')!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n",
+        )
+
+    def test_scheduled_failure_sends_an_alert_and_success_sends_none(self):
+        self.install_notify()
+        self.enable()
+        self.env["FAKE_PULL_FAIL"] = "1"
+        self.assertNotEqual(self.call("auto_upgrade_run").returncode, 0)
+        alerts = self.notifications()
+        self.assertEqual(len(alerts), 1)
+        alert = alerts[0]
+        self.assertEqual(alert[alert.index("-i") + 1], "alert")
+        self.assertEqual(alert[alert.index("-s") + 1], "Fluxer scheduled upgrade failed")
+        self.assertIn("Cannot download all images", alert[alert.index("-d") + 1])
+
+        del self.env["FAKE_PULL_FAIL"]
+        self.success("upgrade", TARGET)
+        self.assertEqual(len(self.notifications()), 1)
+        self.assertNotEqual(self.call("upgrade", TARGET).returncode, 0)
+        self.assertEqual(len(self.notifications()), 1, "Only scheduled failures send an alert")
+
+    def test_pending_token_change_skips_without_using_the_attempt(self):
+        self.enable()
+        marker = self.project / ".cloudflare-tokens-changed"
+        marker.touch()
+        output = self.success("auto_upgrade_run")
+        self.assertIn(f"Skipped {TARGET}. Select Start Fluxer to apply the saved Cloudflare tokens.", output)
+        self.assert_no_upgrade()
+
+        marker.unlink()
+        token = self.project / "secrets/cloudflare-dns-token"
+        token.write_bytes(b"")
+        self.assertIn("Save both Cloudflare tokens.", self.success("auto_upgrade_run"))
+        token.write_bytes(b"private-test-dns-token")
+        self.assert_no_upgrade()
+
+        self.success("auto_upgrade_run")
+        self.assertEqual(self.info()["installed"], TARGET)
+
+    def test_release_that_adds_env_settings_is_skipped(self):
+        self.set_target_file(".env.example", b"FLUXER_NEW_SECRET=\n")
+        self.enable()
+        output = self.success("auto_upgrade_run")
+        self.assertIn("FLUXER_NEW_SECRET", output)
+        self.assert_no_upgrade()
+
+    def test_stale_recovery_status_without_marker_does_not_block_the_schedule(self):
+        self.enable()
+        self.backups.mkdir(mode=0o700, exist_ok=True)
+        stale = {"state": "failed", "phase": "recovery", "message": "Old restore failure."}
+        (self.backups / "restore-status.json").write_text(json.dumps(stale))
+        self.success("auto_upgrade_run")
+        self.assertEqual(self.info()["installed"], TARGET)
+
+    def test_failed_manual_upgrade_is_not_retried_after_manual_recovery(self):
+        self.enable()
+        self.env["FAKE_HEALTH_FAIL"] = "1"
+        self.assertNotEqual(self.call("upgrade", TARGET).returncode, 0)
+        self.assertEqual(self.auto_info(), {"enabled": True, "last_attempt": TARGET})
+        del self.env["FAKE_HEALTH_FAIL"]
+
+        self.recover_manually()
+        runs = self.upgrade_commands().count("up")
+        self.success("auto_upgrade_run")
+        self.assertEqual(self.upgrade_commands().count("up"), runs)
+        self.assertEqual(self.info()["installed"], SOURCE)
+        self.success("upgrade", TARGET)
+        self.assertEqual(self.info()["installed"], TARGET)
+
 
 if __name__ == "__main__":
     unittest.main()

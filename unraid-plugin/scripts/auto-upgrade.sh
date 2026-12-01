@@ -25,7 +25,16 @@ write_auto_upgrade_settings() {
     rm -f -- "$temporary"
     return 1
   fi
-  sync_upgrade_storage "$upgrade_dir"
+  # The upgrade cleanup calls this function, so it returns a status instead of exiting.
+  sync >/dev/null 2>&1 || return 1
+}
+
+auto_upgrade_record_attempt() {
+  local settings enabled
+  settings=$(auto_upgrade_info)
+  [[ $(jq -r '.last_attempt // ""' <<< "$settings") != "$1" ]] || return 0
+  enabled=$(jq -r '.enabled' <<< "$settings") || return 1
+  write_auto_upgrade_settings "$enabled" "$1"
 }
 
 auto_upgrade_set() {
@@ -62,26 +71,54 @@ auto_upgrade_stack_running() (
   done <<< "$desired"
 )
 
+auto_upgrade_log() { printf '%s Scheduled upgrade: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1"; }
+
 auto_upgrade_run() {
-  local settings last installed bundled status_file
+  local settings last installed bundled error output path
   retention_array_available && command -v jq >/dev/null || return 0
-  [[ -f "$project_dir/.env" && ! -L "$project_dir/.env" &&
-    -f "$project_dir/.unraid-autostart" && ! -L "$project_dir/.unraid-autostart" ]] || return 0
-  if upgrade_pending; then return 0; fi
+  [[ -f "$project_dir/.env" && ! -L "$project_dir/.env" ]] || return 0
   settings=$(auto_upgrade_info)
   jq -e '.enabled' <<< "$settings" >/dev/null || return 0
-  for status_file in "$upgrade_status_file" "$restore_status_file"; do
-    if upgrade_previous_status "$status_file" | jq -e '.phase == "recovery"' >/dev/null; then return 0; fi
-  done
   read_upgrade_manifest || return 0
   last=$(jq -r '.last_attempt // ""' <<< "$settings")
   [[ "$last" != "$upgrade_target" ]] || return 0
   installed=$(release_version "$project_dir/UPSTREAM.json") || return 0
   bundled=$(release_version "$upgrade_bundle/UPSTREAM.json") || return 0
   [[ "$installed" == "$upgrade_source" && "$bundled" == "$upgrade_target" ]] || return 0
-  [[ -z $(upgrade_layout_error) && -z $(upgrade_file_error) ]] || return 0
-  (check_runtime && check_project_ownership && check_container_compose_files) >/dev/null 2>&1 || return 0
-  auto_upgrade_stack_running || return 0
-  write_auto_upgrade_settings true "$upgrade_target" || fail 'Cannot record the scheduled upgrade attempt.'
+  # Skipped runs do not use up the one attempt for this release.
+  if upgrade_pending; then
+    auto_upgrade_log "Skipped $upgrade_target. An upgrade or restore needs recovery."
+    return 0
+  fi
+  if [[ ! -f "$project_dir/.unraid-autostart" || -L "$project_dir/.unraid-autostart" ]]; then
+    auto_upgrade_log "Skipped $upgrade_target. Fluxer is stopped."
+    return 0
+  fi
+  error=$(upgrade_layout_error)
+  if [[ -z "$error" ]]; then error=$(upgrade_file_error); fi
+  if [[ -z "$error" ]]; then error=$(upgrade_env_error); fi
+  if [[ -z "$error" ]] && ! output=$( (check_runtime && check_project_ownership && check_container_compose_files) 2>&1 >/dev/null ); then
+    error=${output##*$'\n'}
+    [[ -n "$error" ]] || error='The Docker and project checks failed.'
+  fi
+  for path in cloudflare-dns-token cloudflare-tunnel-token; do
+    if [[ -z "$error" && ! -s "$project_dir/secrets/$path" ]]; then error='Save both Cloudflare tokens.'; fi
+  done
+  if [[ -z "$error" && -e "$project_dir/.cloudflare-tokens-changed" ]]; then
+    error='Select Start Fluxer to apply the saved Cloudflare tokens.'
+  fi
+  if [[ -z "$error" && -n $(find "$project_dir" -type l -print -quit 2>/dev/null) ]]; then
+    error='The project contains a symbolic link.'
+  fi
+  if [[ -z "$error" ]] && ! auto_upgrade_stack_running; then error='Some Fluxer services are not running.'; fi
+  if [[ -n "$error" ]]; then
+    auto_upgrade_log "Skipped $upgrade_target. $error"
+    return 0
+  fi
+  if ! write_auto_upgrade_settings true "$upgrade_target"; then
+    notify_failure 'Fluxer scheduled upgrade failed' 'Cannot record the scheduled upgrade attempt.'
+    fail 'Cannot record the scheduled upgrade attempt.'
+  fi
+  auto_upgrade_log "Starting the upgrade to $upgrade_target."
   run_upgrade "$upgrade_target"
 }

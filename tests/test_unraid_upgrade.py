@@ -55,7 +55,8 @@ elif args[:2] == ['ps', '-a']:
     else:
         print(project)
 elif args[0] == 'ps' or args[:2] == ['volume', 'ls']:
-    pass
+    if args[0] == 'ps' and os.environ.get('FAKE_STILL_RUNNING') == '1':
+        print('0123456789ab')
 elif args[:2] == ['compose', 'version']:
     print('2.40.0')
 elif args[0] != 'compose':
@@ -90,6 +91,7 @@ class UnraidUpgradeFixture:
         self.base = Path(workspace.name).resolve()
         self.plugin = self.base / "plugin"
         self.project = self.base / "appdata" / "fluxer"
+        self.canonical = self.project
         self.backups = self.project.with_name("fluxer-upgrades")
         self.project.mkdir(parents=True, mode=0o700)
         self.bundle = self.plugin / "bundle"
@@ -113,7 +115,7 @@ class UnraidUpgradeFixture:
                 f"COMPOSE_FILE={':'.join(COMPOSE_FILES)}\n"
                 f"FLUXER_DATA_DIR='{self.project / 'data'}'\n"
                 "FLUXER_DOMAIN='chat.example.com'\n"
-                "FLUXER_NAS_IP='192.168.30.10'\n"
+                "FLUXER_NAS_IP='192.168.1.10'\n"
                 "POSTGRES_PASSWORD='private-test-database-key'\n"
                 "FLUXER_LIVEKIT_USE_EXTERNAL_IP=false\n"
                 "FLUXER_LIVEKIT_NODE_IP=203.0.113.1\n"
@@ -132,7 +134,7 @@ class UnraidUpgradeFixture:
         fakebin = self.base / "bin"
         fakebin.mkdir()
         self.write_executable(fakebin / "docker", DOCKER)
-        self.write_executable(fakebin / "ip", "#!/bin/sh\necho '2: br0 inet 192.168.30.10/24 scope global br0'\n")
+        self.write_executable(fakebin / "ip", "#!/bin/sh\necho '2: br0 inet 192.168.1.10/24 scope global br0'\n")
         real_cp = shutil.which("cp")
         self.assertIsNotNone(real_cp)
         self.write_executable(
@@ -141,11 +143,39 @@ class UnraidUpgradeFixture:
 import os
 from pathlib import Path
 import sys
+import signal
+import subprocess
 destination = Path(sys.argv[-1])
 if os.environ.get('FAKE_BACKUP_FAIL') == '1' and destination.name == 'project':
     sys.exit(1)
 cp = os.environ['REAL_CP']
+if os.environ.get('FAKE_BACKUP_KILL') == '1' and destination.parent.name.startswith('.backup-'):
+    subprocess.run([cp, *sys.argv[1:]], check=True)
+    os.closerange(3, 256)
+    os.kill(os.getppid(), signal.SIGKILL)
+    sys.exit(1)
 os.execv(cp, [cp, *sys.argv[1:]])
+''',
+        )
+        self.write_executable(
+            fakebin / "sync",
+            "#!/bin/sh\nprintf '%s\\n' \"$#\" >> \"$FAKE_SYNC_LOG\"\n",
+        )
+        real_df = shutil.which("df")
+        self.assertIsNotNone(real_df)
+        self.write_executable(
+            fakebin / "df",
+            f'''#!/bin/sh
+for path; do :; done
+case "$path" in
+  *"$FAKE_FREE_PATH"*)
+    if [ -n "$FAKE_FREE_KIB" ]; then
+      printf '%s\\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on'
+      printf 'test 999999999 1 %s 1%% /\\n' "$FAKE_FREE_KIB"
+      exit 0
+    fi ;;
+esac
+exec {real_df} "$@"
 ''',
         )
         if shutil.which("flock") is None:
@@ -181,6 +211,10 @@ if args:
             "FAKE_COMPOSE_FILES": ':'.join(COMPOSE_FILES),
             "FAKE_COMPOSE_CONFIG": str(self.config_file),
             "FAKE_DOCKER_LOG": str(self.docker_log),
+            "FAKE_SYNC_LOG": str(self.base / "sync.log"),
+            "FAKE_FREE_PATH": "/",
+            "FAKE_FREE_KIB": "",
+            "FLUXER_NOTIFY_SCRIPT": str(self.base / "notify"),
             "REAL_CP": real_cp,
         }
         self.config_file.write_text(json.dumps(self.compose_config()))
@@ -205,13 +239,56 @@ if args:
                     "name": f"fluxer_{key}",
                     "driver": "local",
                     "driver_opts": {
-                        "type": "none", "o": "bind", "device": str(self.project / "data" / key),
+                        "type": "none", "o": "bind", "device": str(self.canonical / "data" / key),
                     },
                 }
                 for key in DATA_VOLUMES
             },
             "networks": {"default": {"name": "fluxer_default"}},
         }
+
+    def relocate_appdata(self, appdata, link=None):
+        """Move appdata to a new parent. With link, reach it through that symbolic link."""
+        appdata.parent.mkdir(parents=True, exist_ok=True)
+        (self.base / "appdata").rename(appdata)
+        old_data = os.fsencode(self.project / "data")
+        self.canonical = appdata / "fluxer"
+        if link is not None:
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(appdata)
+            appdata = link
+        self.project = appdata / "fluxer"
+        self.backups = self.project.with_name("fluxer-upgrades")
+        self.env["FLUXER_PROJECT_DIR"] = str(self.project)
+        env = self.project / ".env"
+        env.write_bytes(env.read_bytes().replace(old_data, os.fsencode(self.canonical / "data")))
+        self.preserved[".env"] = env.read_bytes()
+        config = self.compose_config()
+        config["services"]["api"]["volumes"] = [
+            {"type": "bind", "source": str(self.canonical / "data/traefik-acme"), "target": "/acme"},
+            {"type": "bind", "source": str(self.project / "Caddyfile"), "target": "/etc/caddy/Caddyfile"},
+        ]
+        self.config_file.write_text(json.dumps(config))
+
+    def set_target_file(self, name, contents):
+        self.target[name] = contents
+        (self.bundle / name).write_bytes(contents)
+        rows = [f"{SOURCE}\t{TARGET}"]
+        for managed in MANAGED_FILES:
+            old, new = self.original[managed], self.target[managed]
+            rows.append(f"{managed}\t{hashlib.sha256(old).hexdigest()}\t{hashlib.sha256(new).hexdigest()}")
+        (self.plugin / "upgrade.tsv").write_text("\n".join(rows) + "\n")
+
+    def recover_manually(self):
+        """Follow the manual recovery guide: restore the backup copy and remove the marker."""
+        backup = self.backup()
+        self.project.rename(self.project.with_name("fluxer-failed"))
+        shutil.copytree(backup, self.project, symlinks=True)
+        (self.backups / "pending").unlink()
+
+    def sync_calls(self):
+        path = Path(self.env["FAKE_SYNC_LOG"])
+        return path.read_text().split() if path.exists() else []
 
     def call(self, *args):
         result = subprocess.run(
@@ -393,6 +470,141 @@ class UnraidUpgradeTests(UnraidUpgradeFixture, unittest.TestCase):
         self.assertEqual(status["state"], "interrupted")
         self.assertFalse(status["available"])
         self.assertNotEqual(self.call("start").returncode, 0)
+
+    def test_upgrade_uses_long_timeouts_and_flushes_all_file_systems(self):
+        result = self.call("upgrade", TARGET)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        stop = next(command for command in self.docker_commands() if "stop" in command)
+        self.assertEqual(stop[stop.index("--timeout") + 1], "60")
+        up = next(command for command in self.docker_commands() if "up" in command)
+        self.assertEqual(up[up.index("--wait-timeout") + 1], "600")
+        calls = self.sync_calls()
+        self.assertGreaterEqual(len(calls), 4)
+        self.assertEqual(set(calls), {"0"}, "sync -f does not reach the disks behind /mnt/user")
+
+    def test_kill_during_backup_copy_allows_start_of_original_release(self):
+        self.env["FAKE_BACKUP_KILL"] = "1"
+        result = self.call("upgrade", TARGET)
+        self.assertEqual(result.returncode, -9)
+        self.assertIn("stop", self.upgrade_commands())
+        self.assertNotIn("up", self.upgrade_commands())
+        self.assertFalse((self.backups / "pending").exists())
+        self.assert_files(self.project, {**self.original, **self.preserved})
+        self.assertEqual(len(list(self.backups.glob(".backup-*"))), 1)
+        status = self.info()
+        self.assertEqual(status["state"], "failed")
+        self.assertNotEqual(status["phase"], "recovery")
+        self.assertTrue(status["available"], status)
+        self.assertIn("Select Start Fluxer", status["message"])
+
+        autostart = self.call("autostart")
+        self.assertEqual(autostart.returncode, 0, autostart.stderr)
+        self.assertIn("up", self.upgrade_commands())
+        del self.env["FAKE_BACKUP_KILL"]
+        retry = self.call("upgrade", TARGET)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(list(self.backups.glob(".backup-*")), [], "The partial copy should be removed")
+        self.assert_files(self.backup(), {**self.original, **self.preserved})
+
+    def test_container_still_running_after_stop_blocks_backup_and_allows_start(self):
+        self.env["FAKE_STILL_RUNNING"] = "1"
+        result = self.call("upgrade", TARGET)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Some Fluxer containers still run.", result.stderr)
+        self.assertNotIn("up", self.upgrade_commands())
+        self.assertFalse((self.backups / "pending").exists())
+        self.assertEqual(list(self.backups.glob("*backup-*")), [])
+        status = self.info()
+        self.assertNotEqual(status["phase"], "recovery")
+        self.assertIn("Select Start Fluxer", status["message"])
+        del self.env["FAKE_STILL_RUNNING"]
+        start = self.call("start")
+        self.assertEqual(start.returncode, 0, start.stderr)
+
+    def test_manual_recovery_clears_upgrade_recovery_status(self):
+        self.env["FAKE_HEALTH_FAIL"] = "1"
+        self.assertNotEqual(self.call("upgrade", TARGET).returncode, 0)
+        self.assertEqual(self.info()["phase"], "recovery")
+        del self.env["FAKE_HEALTH_FAIL"]
+
+        self.recover_manually()
+        status = self.info()
+        self.assertIsNone(status["phase"])
+        self.assertEqual(status["state"], "failed")
+        self.assertTrue(status["available"], status)
+        self.assertNotIn("Restore the matching backup", status["message"])
+        start = self.call("start")
+        self.assertEqual(start.returncode, 0, start.stderr)
+
+    def test_insufficient_space_fails_before_downtime(self):
+        self.env["FAKE_FREE_KIB"] = str(2 * 1024 * 1024)
+        result = self.call("upgrade", TARGET)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("The local backup needs about 3 GiB of free space. Only 2 GiB is free.", result.stderr)
+        self.assertIn("pull", self.upgrade_commands())
+        self.assertNotIn("stop", self.upgrade_commands())
+        self.assertFalse((self.backups / "pending").exists())
+        self.assertEqual(list(self.backups.glob(".backup-*")), [])
+        self.assert_files(self.project, {**self.original, **self.preserved})
+        status = self.info()
+        self.assertEqual(status["state"], "failed")
+        self.assertIn("free space", status["message"])
+
+    def test_free_space_check_uses_the_pool_behind_a_user_share(self):
+        mount = self.base / "mnt"
+        self.relocate_appdata(mount / "user" / "appdata")
+        (mount / "cache" / "appdata" / "fluxer-upgrades").mkdir(parents=True)
+        (mount / "disks" / "appdata" / "fluxer-upgrades").mkdir(parents=True)
+        self.env["FLUXER_MOUNT_ROOT"] = str(mount)
+        self.env["FAKE_FREE_PATH"] = "/mnt/cache/"
+        self.env["FAKE_FREE_KIB"] = "1024"
+        result = self.call("upgrade", TARGET)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Only 0 GiB is free.", result.stderr)
+        self.assertNotIn("stop", self.upgrade_commands())
+
+        self.env["FAKE_FREE_PATH"] = "/mnt/disks/"
+        retry = self.call("upgrade", TARGET)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+
+    def test_upgrade_refuses_release_that_adds_env_settings(self):
+        self.set_target_file(".env.example", b"FLUXER_DOMAIN=\nFLUXER_NEW_SECRET=\n# FLUXER_OPTIONAL=\n")
+        status = self.info()
+        self.assertFalse(status["available"])
+        self.assertEqual(status["state"], "unavailable")
+        self.assertIn("FLUXER_NEW_SECRET", status["message"])
+        self.assertNotIn("FLUXER_DOMAIN", status["message"])
+        self.assertNotIn("FLUXER_OPTIONAL", status["message"])
+        result = self.call("upgrade", TARGET)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("manual upgrade guide", result.stderr)
+        self.assertNotIn("pull", self.upgrade_commands())
+        self.assertNotIn("stop", self.upgrade_commands())
+        self.assert_files(self.project, {**self.original, **self.preserved})
+
+        env = self.project / ".env"
+        env.write_bytes(env.read_bytes() + b"FLUXER_NEW_SECRET='private-test-database-key'\n")
+        self.assertTrue(self.info()["available"])
+
+    def test_upgrade_accepts_symlinked_appdata_parent(self):
+        self.relocate_appdata(self.base / "pool" / "appdata", self.base / "user" / "appdata")
+        self.assertTrue(self.info()["available"])
+        result = self.call("upgrade", TARGET)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_files(self.canonical, {**self.target, **self.preserved})
+        self.assert_files(self.backup(), {**self.original, **self.preserved})
+
+        config = json.loads(self.config_file.read_text())
+        config["volumes"]["postgres-data"]["driver_opts"]["device"] = str(self.base / "other" / "postgres-data")
+        self.config_file.write_text(json.dumps(config))
+        (self.project / "UPSTREAM.json").write_bytes(self.original["UPSTREAM.json"])
+        for name in REPLACED_FILES:
+            (self.project / name).write_bytes(self.original[name])
+        self.docker_log.unlink()
+        rejected = self.call("upgrade", TARGET)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("unsupported storage settings", rejected.stderr)
+        self.assertNotIn("stop", self.upgrade_commands())
 
 
 if __name__ == "__main__":

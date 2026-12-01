@@ -9,6 +9,10 @@ upgrade_compose_files=(
   docker-compose.yml docker-compose.proxy.yml compose.unraid.yml
   compose.ingress.yml compose.voice-direct.yml
 )
+# Seconds to wait for health checks after an upgrade or restore, and for each container to stop.
+upgrade_wait_timeout=600
+upgrade_stop_timeout=60
+upgrade_mount_root=${FLUXER_MOUNT_ROOT:-/mnt}
 
 upgrade_pending() { [[ -e "$upgrade_pending_file" || -L "$upgrade_pending_file" ]]; }
 check_upgrade_pending() {
@@ -74,13 +78,13 @@ upgrade_layout_error() {
   local saved_files data root actual_data expected_files
   if [[ -L "$project_dir" || ! -f "$project_dir/.env" || -L "$project_dir/.env" ]]; then
     printf '%s' 'The automatic upgrade requires the standard project folder and .env file.'
-    return
+    return 0
   fi
   saved_files=$(env_value COMPOSE_FILE) || saved_files=''
   expected_files=$(IFS=:; printf '%s' "${upgrade_compose_files[*]}")
   if [[ "$saved_files" != "$expected_files" ]]; then
     printf '%s' 'This project uses a custom Compose file list. Use the manual upgrade guide.'
-    return
+    return 0
   fi
   data=$(env_value FLUXER_DATA_DIR) || data=''
   root=$(realpath "$project_dir" 2>/dev/null) || root=''
@@ -88,6 +92,30 @@ upgrade_layout_error() {
   if [[ -z "$root" || ! -d "$data" || -L "$project_dir/data" || "$actual_data" != "$root/data" ]]; then
     printf '%s' 'The automatic upgrade requires storage in the project data folder. Use the manual upgrade guide.'
   fi
+}
+
+upgrade_env_keys() {
+  local line
+  [[ -f "$1" && ! -L "$1" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)= ]]; then printf '%s\n' "${BASH_REMATCH[1]}"; fi
+  done < "$1"
+  return 0
+}
+
+upgrade_env_error() {
+  local key source_keys live_keys added=''
+  source_keys=$'\n'$(upgrade_env_keys "$project_dir/.env.example")$'\n'
+  live_keys=$'\n'$(upgrade_env_keys "$project_dir/.env")$'\n'
+  while IFS= read -r key; do
+    [[ "$source_keys" != *$'\n'"$key"$'\n'* && "$live_keys" != *$'\n'"$key"$'\n'* &&
+       ", $added, " != *", $key, "* ]] || continue
+    added+="${added:+, }$key"
+  done < <(upgrade_env_keys "$upgrade_bundle/.env.example")
+  if [[ -n "$added" ]]; then
+    printf 'The bundled release adds settings that this project does not have: %s. Use the manual upgrade guide.' "$added"
+  fi
+  return 0
 }
 
 upgrade_dir_is_private() {
@@ -125,6 +153,11 @@ upgrade_info() {
     phase=$(jq -r '.phase // ""' <<< "$previous")
     if [[ -e "$lock_file" ]] && ! flock -n "$lock_file" true; then locked=true; fi
   fi
+  if [[ "$phase" == recovery ]] && ! upgrade_pending; then
+    # Manual recovery removed the marker.
+    phase=''
+    message='A previous upgrade failed and its recovery marker was removed. Check the project, then start Fluxer or retry the upgrade.'
+  fi
   if [[ "$locked" == true && "$state" == running ]]; then
     :
   elif upgrade_pending; then
@@ -151,6 +184,7 @@ upgrade_info() {
   else
     error=$(upgrade_layout_error)
     if [[ -z "$error" ]]; then error=$(upgrade_file_error); fi
+    if [[ -z "$error" ]]; then error=$(upgrade_env_error); fi
     if [[ -n "$error" ]]; then
       state=unavailable
       message=$error
@@ -158,7 +192,7 @@ upgrade_info() {
       available=true
       if [[ "$state" == running ]]; then
         state=failed
-        message='The upgrade was interrupted before it replaced the project files. You can retry.'
+        message='The upgrade was interrupted before it replaced the project files. Select Start Fluxer to resume the original release, or retry the upgrade.'
       elif [[ "$state" != failed ]]; then
         state=ready
         message='The bundled upgrade is ready. Fluxer will stop for the backup and start after the update.'
@@ -179,11 +213,64 @@ check_backup_source() {
 }
 
 sync_upgrade_storage() {
-  if [[ "$OSTYPE" == linux* ]]; then
-    sync -f "$@" >/dev/null 2>&1 || upgrade_fail 'Cannot flush the project files to storage.'
-  else
-    sync >/dev/null 2>&1 || upgrade_fail 'Cannot flush the project files to storage.'
+  # The /mnt/user FUSE file system ignores sync -f, so flush every file system.
+  sync >/dev/null 2>&1 || upgrade_fail 'Cannot flush the project files to storage.'
+}
+
+# Prints the free space in KiB where new files in a folder are stored.
+upgrade_free_space() {
+  local path relative candidate free lowest=''
+  path=$(realpath -- "$1") || return 1
+  if [[ "$path" == "$upgrade_mount_root/user/"* ]]; then
+    # User shares report combined space. Check each pool or disk that holds the folder.
+    relative=${path#"$upgrade_mount_root/user/"}
+    for candidate in "$upgrade_mount_root"/*/"$relative"; do
+      case "${candidate#"$upgrade_mount_root/"}" in user/*|user0/*|disks/*|remotes/*|addons/*|rootshare/*) continue ;; esac
+      [[ -d "$candidate" ]] || continue
+      free=$(df -Pk -- "$candidate" | awk 'NR == 2 { print $4 }') || return 1
+      [[ "$free" =~ ^[0-9]+$ ]] || return 1
+      if [[ -z "$lowest" ]] || (( free < lowest )); then lowest=$free; fi
+    done
   fi
+  if [[ -z "$lowest" ]]; then
+    lowest=$(df -Pk -- "$path" | awk 'NR == 2 { print $4 }') || return 1
+  fi
+  [[ "$lowest" =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$lowest"
+}
+
+# Fails unless the folder for a copy has the size of the source plus 10%, and at least 2 GiB more.
+check_copy_space() {
+  local source=$1 label=$2 size free extra required
+  size=$( { du -sk -- "$source" 2>/dev/null || true; } | awk 'NR == 1 { print $1 }')
+  [[ "$size" =~ ^[0-9]+$ ]] || upgrade_fail 'Cannot measure the size of the data to copy.'
+  free=$(upgrade_free_space "$upgrade_dir") || upgrade_fail 'Cannot check the free space for the copy.'
+  extra=$(( size / 10 ))
+  if (( extra < 2097152 )); then extra=2097152; fi
+  required=$(( size + extra ))
+  if (( free < required )); then
+    upgrade_fail "$label needs about $(( (required + 1048575) / 1048576 )) GiB of free space. Only $(( free / 1048576 )) GiB is free. Free up space before you retry."
+  fi
+  return 0
+}
+
+remove_interrupted_copies() {
+  local leftover
+  # Only these temporary folders remain after an interrupted copy. Preserved projects are never removed.
+  for leftover in "$upgrade_dir"/.backup-?????? "$upgrade_dir"/stage-?????? "$upgrade_dir"/.restore-stage-??????; do
+    retention_private_directory "$leftover" || continue
+    if [[ "$OSTYPE" == linux* ]]; then
+      retention_unmounted "$leftover" || continue
+      rm -rf --one-file-system -- "$leftover" || true
+    else
+      rm -rf -- "$leftover" || true
+    fi
+  done
+  for leftover in "$upgrade_dir"/displaced-??????; do
+    retention_private_directory "$leftover" || continue
+    rmdir -- "$leftover" 2>/dev/null || true
+  done
+  return 0
 }
 
 check_container_compose_files() {
@@ -231,14 +318,24 @@ cleanup_upgrade() {
   set +e
   if (( code != 0 )); then
     if [[ "$upgrade_files_started" == true ]]; then
-      if [[ "$upgrade_launch_started" == true ]]; then docker compose stop >/dev/null 2>&1; fi
-      write_upgrade_status failed recovery "$upgrade_failure Restore the matching backup before starting Fluxer."
+      if [[ "$upgrade_launch_started" == true ]]; then
+        docker compose stop --timeout "$upgrade_stop_timeout" >/dev/null 2>&1
+      fi
+      upgrade_failure="$upgrade_failure Restore the matching backup before starting Fluxer."
+      write_upgrade_status failed recovery "$upgrade_failure"
     else
-      if [[ "$upgrade_created_pending" == true ]]; then
-        rm -f -- "$upgrade_pending_file"
+      if [[ "$upgrade_created_pending" == true ]]; then rm -f -- "$upgrade_pending_file"; fi
+      if [[ "$upgrade_stop_started" == true ]]; then
         upgrade_failure="$upgrade_failure Select Start Fluxer to resume the original release."
       fi
       write_upgrade_status failed "$upgrade_phase" "$upgrade_failure"
+    fi
+    # The scheduled upgrade does not retry a release that failed. Retry it from Settings.
+    if [[ -n "${upgrade_target:-}" && "${upgrade_target:-}" == "$upgrade_expected" ]]; then
+      auto_upgrade_record_attempt "$upgrade_target"
+    fi
+    if [[ "$action" == auto_upgrade_run ]]; then
+      notify_failure 'Fluxer scheduled upgrade failed' "$upgrade_failure"
     fi
   fi
   if [[ -n "$upgrade_stage" ]]; then rm -rf -- "$upgrade_stage"; fi
@@ -247,15 +344,19 @@ cleanup_upgrade() {
 }
 
 check_local_upgrade_storage() {
-  local config=$1 backing_root=${2:-$project_dir} volume device backing_device actual volume_names
+  local config=$1 backing_root=${2:-$project_dir} volume device backing_device actual volume_names canonical
   local storage_keys='["edge-config","edge-data","media-proxy-tmp","meilisearch-data","nats-data","postgres-data","seaweedfs-data","valkey-data"]'
-  if ! jq -e --arg root "$project_dir" --argjson keys "$storage_keys" '
+  # An exclusive share reaches the project through a symbolic link. Accept both paths.
+  canonical=$(project_real_path) || upgrade_fail 'Cannot check the project folder.'
+  if ! jq -e --arg root "$project_dir" --arg canonical "$canonical" --argjson keys "$storage_keys" '
+    def in_project: . as $path | any($root, $canonical; . as $base | $path | startswith($base + "/"));
     .name == "fluxer" and (.services | has("api")) and (.volumes | keys == $keys) and
     (all(.volumes | to_entries[]; .key as $key | .value |
       .name == ("fluxer_" + $key) and .driver == "local" and (.external // false) == false and
-      .driver_opts == {device: ($root + "/data/" + $key), type: "none", o: "bind"})) and
+      .driver_opts as $options |
+      any($root, $canonical; $options == {device: (. + "/data/" + $key), type: "none", o: "bind"}))) and
     (all(.services[].volumes[]?; .type != "bind" or .source == "/var/run/docker.sock" or
-      (.source | startswith($root + "/")))) and
+      (.source | in_project))) and
     (.services.api.environment |
       (.FLUXER_POSTGRES_HOST // "postgres") == "postgres" and (.FLUXER_POSTGRES_URL // "") == "" and
       ((.FLUXER_POSTGRES_PORT // "") as $port | ($port == "" or $port == "5432")) and
@@ -302,18 +403,21 @@ run_upgrade() {
   upgrade_dir_is_private || fail 'The upgrade folder must belong to the administrator and use mode 700.'
   [[ ! -L "$upgrade_status_file" && ( ! -e "$upgrade_status_file" || -f "$upgrade_status_file" ) ]] ||
     fail 'The upgrade status path must be a regular file.'
+  upgrade_expected=$expected
   upgrade_backup=''
   upgrade_backup_dir=''
   upgrade_stage=''
   upgrade_failure='The upgrade stopped because an operation failed.'
   upgrade_phase=checking
   upgrade_created_pending=false
+  upgrade_stop_started=false
   upgrade_files_started=false
   upgrade_launch_started=false
   trap 'cleanup_upgrade "$?"' EXIT
   trap 'exit 130' INT
   trap 'exit 143' HUP TERM
   write_upgrade_status running checking 'Checking the bundled release and project files.'
+  remove_interrupted_copies
   read_upgrade_manifest || upgrade_fail 'The plugin does not have a valid upgrade manifest.'
   [[ "$upgrade_target" == "$expected" && $(release_version "$upgrade_bundle/UPSTREAM.json") == "$expected" ]] ||
     upgrade_fail 'The bundled release changed. Refresh the upgrade details.'
@@ -322,6 +426,8 @@ run_upgrade() {
   error=$(upgrade_layout_error)
   [[ -z "$error" ]] || upgrade_fail "$error"
   error=$(upgrade_file_error)
+  [[ -z "$error" ]] || upgrade_fail "$error"
+  error=$(upgrade_env_error)
   [[ -z "$error" ]] || upgrade_fail "$error"
   check_backup_source
   check_runtime
@@ -365,12 +471,12 @@ run_upgrade() {
   if [[ "$action" == auto_upgrade_run ]] && ! auto_upgrade_stack_running; then
     upgrade_fail 'The project stopped while the scheduled upgrade downloaded images.'
   fi
+  check_copy_space "$project_dir" 'The local backup'
   upgrade_backup_dir=$(mktemp -d "$upgrade_dir/.backup-XXXXXX") || upgrade_fail 'Cannot create the backup folder.'
   write_upgrade_status running stopping 'Stopping Fluxer for a consistent backup.'
-  (set -o noclobber; : > "$upgrade_pending_file") || upgrade_fail 'Cannot reserve the upgrade recovery marker.'
-  upgrade_created_pending=true
-  sync_upgrade_storage "$upgrade_dir"
-  docker compose stop >/dev/null 2>&1 || upgrade_fail 'Cannot stop all Fluxer services for the backup.'
+  upgrade_stop_started=true
+  docker compose stop --timeout "$upgrade_stop_timeout" >/dev/null 2>&1 ||
+    upgrade_fail 'Cannot stop all Fluxer services for the backup.'
   running=$(docker ps --filter label=com.docker.compose.project=fluxer --format '{{.ID}}' 2>/dev/null) ||
     upgrade_fail 'Cannot check if the Fluxer stack stopped.'
   [[ -z "$running" ]] || upgrade_fail 'Some Fluxer containers still run. Check them before you retry.'
@@ -387,6 +493,9 @@ run_upgrade() {
   move_project_directory "$upgrade_backup_dir" "$backup_final" || upgrade_fail 'Cannot publish the completed project backup.'
   upgrade_backup_dir=$backup_final
   upgrade_backup="$upgrade_backup_dir/project"
+  # Until this marker exists, an interruption leaves the original release ready to start.
+  (set -o noclobber; : > "$upgrade_pending_file") || upgrade_fail 'Cannot reserve the upgrade recovery marker.'
+  upgrade_created_pending=true
   write_upgrade_status running applying 'Applying the bundled release files.'
   sync_upgrade_storage "$upgrade_dir"
 
@@ -400,7 +509,7 @@ run_upgrade() {
   write_upgrade_status running starting 'Starting the new Fluxer release and waiting for container health checks.'
   sync_upgrade_storage "$project_dir" "$upgrade_dir"
   upgrade_launch_started=true
-  docker compose up -d --pull never --wait --wait-timeout 300 >/dev/null 2>&1 ||
+  docker compose up -d --pull never --wait --wait-timeout "$upgrade_wait_timeout" >/dev/null 2>&1 ||
     upgrade_fail 'The new release did not start and pass its container health checks.'
   : > .unraid-autostart
   chmod 600 .unraid-autostart
@@ -408,5 +517,6 @@ run_upgrade() {
   write_upgrade_status completed complete 'Fluxer started, passed container health checks, and recorded the upgraded release.'
   sync_upgrade_storage "$project_dir" "$upgrade_dir"
   rm -f -- "$upgrade_pending_file"
+  sync >/dev/null 2>&1 || true
   printf '%s\n' 'The Fluxer upgrade completed.'
 }
