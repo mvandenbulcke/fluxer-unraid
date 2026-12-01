@@ -1,4 +1,6 @@
 #!/bin/bash
+# fluxerctl sources this library after it sets the shared settings.
+# shellcheck disable=SC2154
 
 auto_upgrade_file="$upgrade_dir/auto-upgrade.json"
 

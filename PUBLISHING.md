@@ -22,21 +22,29 @@ Beta `2026.11.03.6` is public. It adds documentation, package checks, and catalo
 
 The builder checks the target files against the manifest. The guided upgrade checks the installed files before it stops the stack. If the layout or source release needs manual steps, document those steps before publishing.
 
+## Change the managed ingress file
+
+The plugin manages `compose.ingress.yml` in each project. **Start Fluxer** replaces a project file whose SHA256 is in `unraid-plugin/managed-ingress.txt` with the bundled file. It stops for a manual merge on any other change. The guided upgrade accepts the source file, a listed file, or the bundled file. If a listed file has another Compose layout, the upgrade asks for **Start Fluxer** first.
+
+1. Before you change `compose.ingress.yml`, add the SHA256 of the shipped file to `unraid-plugin/managed-ingress.txt`. Put one checksum on each line.
+2. In `unraid-plugin/upgrade.tsv`, keep the shipped checksum as the source and use the new file for the target. The builder fails when the source checksum is missing from the managed list.
+3. Run the package tests. They check every committed version of `compose.ingress.yml` against the list.
+
 ## Beta release
 
-1. Add the matching `## YYYY.MM.DD.N` section to [CHANGELOG.md](CHANGELOG.md) before a release build or tag.
+1. Add the matching `## YYYY.MM.DD.N` section to [CHANGELOG.md](CHANGELOG.md) before a release build or tag. Set `DEFAULT_VERSION` in `tools/build-unraid-plugin.py` to the same version.
 2. Run the checks in [CONTRIBUTING.md](CONTRIBUTING.md) for the final commit. Use the intended version for the package build:
 
    ```text
    python3 tools/build-unraid-plugin.py --version YYYY.MM.DD.N --repository mvandenbulcke/fluxer-unraid
    ```
 
-   Replace `YYYY.MM.DD.N` with a new version, with `N` greater than zero.
+   Replace `YYYY.MM.DD.N` with a new version, with `N` from 1 to 9. Unraid compares plugin versions as text, so `2026.11.03.10` would sort before `2026.11.03.9`. Use the next date for more releases.
 3. Complete the package review below.
-4. Push a new `vYYYY.MM.DD.N` tag for that tested commit. The version must match the package build and changelog entry.
+4. Push the tested commit to `main`. Then push a new `vYYYY.MM.DD.N` tag for that commit. The version must match the package build and changelog entry.
 5. Download the release artifacts. Check their SHA256 checksums before installation.
 
-The manifest uses the changelog section for the exact package version as its release notes. The release workflow tests the tagged commit and builds three artifacts: the versioned archive, `fluxer.plg`, and `SHA256SUMS`. The manifest downloads that exact archive. The stable install URL points to the latest release manifest:
+The manifest uses the changelog section for the exact package version as its release notes. A release build also includes the sections of unpublished versions after the latest release. The release workflow runs the required checks on Ubuntu 24.04 and the latest Ubuntu. It refuses a tag that is not on `main` or a version that does not sort after the latest release. It builds three artifacts: the versioned archive, `fluxer.plg`, and `SHA256SUMS`. Only the final publish job can write to the repository. The manifest downloads that exact archive. The stable install URL points to the latest release manifest:
 
 ```text
 https://github.com/mvandenbulcke/fluxer-unraid/releases/latest/download/fluxer.plg

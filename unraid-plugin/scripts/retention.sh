@@ -1,4 +1,6 @@
 #!/bin/bash
+# fluxerctl sources this library after it sets the shared settings.
+# shellcheck disable=SC2154
 
 retention_days_file="$upgrade_dir/retention-days"
 retention_marker=.fluxer-retention.json
@@ -257,7 +259,7 @@ retention_cleanup() {
     backup=$(restore_backup_project "$id") || continue
     directory=${backup%/project}
     timestamp=$(restore_path_timestamp "$directory") || continue
-    [[ "$timestamp" =~ ^[0-9]+$ ]] && (( timestamp < cutoff )) || continue
+    { [[ "$timestamp" =~ ^[0-9]+$ ]] && (( timestamp < cutoff )); } || continue
     timestamp=$(retention_certified_timestamp "$backup" "$id") || continue
     (( timestamp < cutoff )) || continue
     release=$(release_version "$backup/UPSTREAM.json") || release=unknown

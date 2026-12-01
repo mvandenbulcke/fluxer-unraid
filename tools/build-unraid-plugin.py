@@ -61,6 +61,7 @@ PLUGIN_SUFFIXES = {
     ".png", ".sh", ".svg", ".tsv", ".txt",
 }
 FORBIDDEN_COMPONENTS = {".git", ".env", "data", "secrets", "backups", "dist"}
+MANAGED_INGRESS_LIST = "unraid-plugin/managed-ingress.txt"
 
 
 def fail(message: str) -> None:
@@ -75,9 +76,10 @@ def repository_slug(value: str) -> str:
     return value
 
 
-def release_version(value: str) -> str:
-    if not re.fullmatch(r"\d{4}\.\d{2}\.\d{2}\.[1-9]\d*", value):
-        fail("Use YYYY.MM.DD.N for --version, with N greater than zero.")
+def release_version(value: str, option: str = "--version") -> str:
+    # Unraid compares plugin versions as text, so 2026.11.03.10 would sort before 2026.11.03.9.
+    if not re.fullmatch(r"\d{4}\.\d{2}\.\d{2}\.[1-9]", value):
+        fail(f"Use YYYY.MM.DD.N for {option}, with N from 1 to 9. Use the next date for more releases.")
     year, month, day, _ = map(int, value.split("."))
     try:
         dt.date(year, month, day)
@@ -177,6 +179,20 @@ def sha256(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def managed_ingress_digests(source: Path) -> set[str]:
+    """Return the digests of older managed ingress files that Start may replace."""
+    path = source / MANAGED_INGRESS_LIST
+    if not path.exists() and not path.is_symlink():
+        return set()
+    digests = set()
+    for line in source_file(source, MANAGED_INGRESS_LIST).read_text(encoding="utf-8").splitlines():
+        if line and not line.startswith("#"):
+            if not re.fullmatch(r"[0-9a-f]{64}", line):
+                fail(f"Invalid digest in {MANAGED_INGRESS_LIST}: {line}")
+            digests.add(line)
+    return digests
+
+
 def check_upgrade_manifest(source: Path) -> None:
     manifest = source / "unraid-plugin/upgrade.tsv"
     if not manifest.exists() and not manifest.is_symlink():
@@ -202,23 +218,37 @@ def check_upgrade_manifest(source: Path) -> None:
             fail(f"Unexpected or duplicate upgrade file: {name}")
         if not re.fullmatch(r"[0-9a-f]{64}", installed) or bundled != sha256(source_file(source, name)):
             fail(f"Invalid upgrade checksum: {name}")
+        # Start replaces the source release's ingress file before an upgrade, so it must know that file.
+        if name == "compose.ingress.yml" and installed != bundled and installed not in managed_ingress_digests(source):
+            fail(f"Add the source compose.ingress.yml digest to {MANAGED_INGRESS_LIST}.")
         seen.add(name)
     if seen != UPGRADE_FILES:
         fail("The upgrade manifest must cover all deployment files.")
 
 
-def release_notes(source: Path, version: str) -> str:
+def version_key(value: str) -> tuple[int, ...]:
+    return tuple(map(int, value.split(".")))
+
+
+def release_notes(source: Path, version: str, since: str | None = None) -> str:
+    """Return the notes for version and for every unpublished version after since, newest first."""
     lines = source_file(source, "CHANGELOG.md").read_text(encoding="utf-8").splitlines()
-    heading = f"## {version}"
-    try:
-        start = lines.index(heading) + 1
-    except ValueError:
+    sections: dict[str, str] = {}
+    headings = [index for index, line in enumerate(lines) if line.startswith("## ")]
+    for start, end in zip(headings, [*headings[1:], len(lines)]):
+        heading = lines[start][3:].strip()
+        if re.fullmatch(r"\d{4}\.\d{2}\.\d{2}\.\d+", heading):
+            sections[heading] = "\n".join(lines[start + 1:end]).strip()
+    if not sections.get(version):
         fail(f"Add release notes for {version} to CHANGELOG.md.")
-    end = next((index for index in range(start, len(lines)) if lines[index].startswith("## ")), len(lines))
-    body = "\n".join(lines[start:end]).strip()
-    if not body:
-        fail(f"Add release notes for {version} to CHANGELOG.md.")
-    return f"### {version}\n\n{body}\n"
+    selected = [
+        heading for heading in sections
+        if heading == version or (
+            since is not None and version_key(since) < version_key(heading) < version_key(version)
+        )
+    ]
+    selected.sort(key=version_key, reverse=True)
+    return "\n".join(f"### {heading}\n\n{sections[heading]}\n" for heading in selected if sections[heading])
 
 
 def build_manifest(repository: str, version: str, archive_name: str, digest: str, changes: str | None = None) -> bytes:
@@ -232,6 +262,7 @@ def build_manifest(repository: str, version: str, archive_name: str, digest: str
         "launch": "Settings/Fluxer",
         "pluginURL": f"{repository_url}/releases/latest/download/fluxer.plg",
         "min": "7.0.0",
+        "max": "7.99.99",
         "support": f"{repository_url}/issues",
         "project": repository_url,
         "icon": "comments",
@@ -271,12 +302,14 @@ set -euo pipefail
 umask 022
 archive='{cache_path}'
 prefix='{PLUGIN_PREFIX}'
+plugin_path='{plugin_path}'
 cron='/boot/config/plugins/fluxer/backup-retention.cron'
 if [[ -L "$cron" || ( -e "$cron" && ! -f "$cron" ) ]]; then
   printf '%s\\n' 'The backup schedule path must be a regular file.' >&2
   exit 1
 fi
 members=$(tar -tzf "$archive")
+declare -A packaged=()
 while IFS= read -r member; do
   case "$member" in
     "$prefix"|"$prefix/"|"$prefix/"*) ;;
@@ -285,11 +318,28 @@ while IFS= read -r member; do
   case "/$member/" in
     *"/../"*|*"/./"*) printf '%s\\n' 'The Fluxer package contains an invalid path.' >&2; exit 1 ;;
   esac
+  member=${{member%/}}
+  if [[ "$member" != "$prefix" ]]; then packaged[${{member#"$prefix"}}]=1; fi
 done <<< "$members"
-install -d -m 0755 '{plugin_path}'
+# An upgrade or restore reads the bundled files. Wait until it finishes.
+mkdir -p /var/lock
+exec 9>/var/lock/fluxer-unraid.lock
+if ! flock -w 60 9; then
+  printf '%s\\n' 'A Fluxer operation is running. Update the plugin after it finishes.' >&2
+  exit 1
+fi
+install -d -m 0755 "$plugin_path"
 tar -xzf "$archive" -C / --no-same-owner --no-same-permissions "$prefix"
-install -m 0644 -- '{plugin_path}/backup-retention.cron' "$cron"
+# Remove files that this release no longer ships. Otherwise they stay active until a reboot.
+while IFS= read -r -d '' path; do
+  relative=${{path#"$plugin_path"}}
+  if [[ -z "${{packaged[$relative]:-}}" ]]; then rm -rf -- "$path"; fi
+done < <(find "$plugin_path" -xdev -mindepth 1 -depth -print0)
+exec 9>&-
+install -m 0644 -- "$plugin_path/backup-retention.cron" "$cron"
 /usr/local/sbin/update_cron
+# Unraid reinstalls the current archive at boot. Archives of earlier versions are no longer used.
+find /boot/config/plugins/fluxer -maxdepth 1 -type f -name 'fluxer-unraid-*.tar.gz' ! -name "${{archive##*/}}" -delete
 printf '%s\\n' 'Fluxer settings are available under Settings > Fluxer.'
 printf '%s\\n' 'Use the Settings page to configure and start the containers.'
 """.strip() + "\n"
@@ -306,6 +356,8 @@ rm -f -- /boot/config/plugins/fluxer/backup-retention.cron
 if [[ -d "$plugin_path" && ! -L "$plugin_path" ]]; then
   find "$plugin_path" -xdev -depth -delete
 fi
+rm -f -- /boot/config/plugins/fluxer/fluxer-unraid-*.tar.gz
+rmdir -- /boot/config/plugins/fluxer 2>/dev/null || true
 printf '%s\\n' 'Removed the Fluxer settings plugin.'
 printf '%s\\n' 'Existing containers, settings, secrets, and application data remain in place.'
 """.strip() + "\n"
@@ -316,15 +368,21 @@ printf '%s\\n' 'Existing containers, settings, secrets, and application data rem
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", default=DEFAULT_VERSION)
+    parser.add_argument("--since", help="the latest published version; the notes include every later version")
     parser.add_argument("--repository", default=DEFAULT_REPOSITORY)
     parser.add_argument("--source", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--output-dir", type=Path)
     arguments = parser.parse_args()
     repository = repository_slug(arguments.repository)
     version = release_version(arguments.version)
+    since = release_version(arguments.since, "--since") if arguments.since else None
+    if since is not None and not version > since:
+        # Unraid offers an update only when the new version sorts after the installed one as text.
+        fail(f"Version {version} must sort after the latest release {since}.")
     source = arguments.source.resolve()
     output = (arguments.output_dir or source / "dist").resolve()
-    changes = release_notes(source, version)
+    changes = release_notes(source, version, since)
+    managed_ingress_digests(source)
     check_upgrade_manifest(source)
     inventory = package_inventory(source)
     output.mkdir(parents=True, exist_ok=True)

@@ -1,4 +1,6 @@
 #!/bin/bash
+# fluxerctl sources this library after it sets the shared settings.
+# shellcheck disable=SC2154
 
 upgrade_dir="$project_dir-upgrades"
 upgrade_pending_file="$upgrade_dir/pending"
@@ -84,6 +86,15 @@ upgrade_hash_matches() {
   [[ "${digest%% *}" == "$2" ]]
 }
 
+# Start replaces older managed ingress files, so the project can already have the bundled file.
+upgrade_ingress_matches() {
+  local digest
+  [[ -f "$project_dir/compose.ingress.yml" && ! -L "$project_dir/compose.ingress.yml" ]] || return 1
+  digest=$(sha256sum < "$project_dir/compose.ingress.yml") || return 1
+  digest=${digest%% *}
+  [[ "$digest" == "$1" ]] || managed_ingress_known "$digest"
+}
+
 upgrade_file_error() {
   local index path
   for index in "${!upgrade_paths[@]}"; do
@@ -91,6 +102,9 @@ upgrade_file_error() {
     if ! upgrade_hash_matches "$upgrade_bundle/$path" "${upgrade_next_hashes[$index]}"; then
       printf 'The bundled file %s does not match the upgrade manifest. Reinstall the Fluxer plugin.' "$path"
       return 0
+    fi
+    if [[ "$path" == compose.ingress.yml ]] && upgrade_ingress_matches "${upgrade_next_hashes[$index]}"; then
+      continue
     fi
     if ! upgrade_hash_matches "$project_dir/$path" "${upgrade_previous_hashes[$index]}"; then
       printf 'The project file %s differs from the supported source release. Use the manual upgrade guide.' "$path"
@@ -326,7 +340,7 @@ check_container_compose_files() {
   while IFS='|' read -r container file_list; do
     [[ -n "$container" ]] || continue
     IFS=, read -ra files <<< "$file_list"
-    [[ -n "$file_list" && ${#files[@]} == ${#upgrade_compose_files[@]} ]] ||
+    [[ -n "$file_list" && ${#files[@]} == "${#upgrade_compose_files[@]}" ]] ||
       upgrade_fail 'The existing containers use a custom Compose file list. Use the manual upgrade guide.'
     for index in "${!upgrade_compose_files[@]}"; do
       path=${upgrade_compose_files[$index]}
@@ -494,7 +508,7 @@ run_upgrade() {
       upgrade_fail 'A staged release file does not match the upgrade manifest. Refresh the upgrade details.'
   done
   for path in "${upgrade_compose_files[@]}"; do candidate_args+=(-f "$upgrade_stage/$path"); done
-  cd "$project_dir"
+  cd -- "$project_dir" || upgrade_fail 'Cannot open the project folder.'
   docker compose config --format json > "$upgrade_stage/current.json" 2>/dev/null ||
     upgrade_fail 'The current Compose configuration failed validation.'
   docker compose "${candidate_args[@]}" config --format json > "$upgrade_stage/candidate.json" 2>/dev/null ||
@@ -504,6 +518,9 @@ run_upgrade() {
   if ! jq -es 'def layout: {name, services: (.services | keys), volumes, networks,
     mounts: (.services | map_values({volumes, ports}))}; (.[0] | layout) == (.[1] | layout)' \
     "$upgrade_stage/current.json" "$upgrade_stage/candidate.json" >/dev/null 2>&1; then
+    # A new managed ingress file can change the layout. Start installs it without an upgrade.
+    cmp -s -- "$upgrade_bundle/compose.ingress.yml" "$project_dir/compose.ingress.yml" ||
+      upgrade_fail 'Select Start Fluxer to update the managed ingress file, then retry the upgrade.'
     upgrade_fail 'The bundled upgrade changes the Compose layout. Use the manual upgrade guide.'
   fi
 
@@ -548,7 +565,9 @@ run_upgrade() {
   upgrade_files_started=true
   for index in "${!upgrade_paths[@]}"; do
     path=${upgrade_paths[$index]}
-    if [[ "$path" != UPSTREAM.json && "${upgrade_previous_hashes[$index]}" != "${upgrade_next_hashes[$index]}" ]]; then
+    # Replace each file that differs from the bundled release. The file checks allow only the source
+    # release and, for ingress, the bundled file or an older managed file.
+    if [[ "$path" != UPSTREAM.json ]] && ! upgrade_hash_matches "$project_dir/$path" "${upgrade_next_hashes[$index]}"; then
       install_upgrade_file "$path" || upgrade_fail 'Cannot replace a managed release file.'
     fi
   done

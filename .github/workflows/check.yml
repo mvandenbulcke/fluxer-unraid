@@ -5,26 +5,65 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  # The release workflow runs these checks before it builds a release.
+  workflow_call:
 
 permissions:
   contents: read
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Ubuntu 24.04 has bash 5.2, like Unraid 7.0 and 7.1. ubuntu-latest covers newer tools.
+        os: [ubuntu-24.04, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          # A package test checks every committed compose.ingress.yml against the managed list.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Show tool versions
+        run: |
+          bash --version | head -n 1
+          mv --version | head -n 1
+          php --version | head -n 1
+          python3 --version
       - name: Check shell scripts
         run: |
           for script in setup.sh set-tokens.sh start.sh unraid-plugin/scripts/* unraid-plugin/event/docker_started; do
             bash -n "$script"
           done
+      - name: Check for bare return statements
+        run: |
+          # Bash 5.2 gives a bare return in a trap the status from before the trap.
+          if grep -nE '(^|[;&|{(]|\bthen|\bdo|\belse)[[:space:]]*return[[:space:]]*($|[;&|})#])' \
+            setup.sh set-tokens.sh start.sh unraid-plugin/scripts/* unraid-plugin/event/docker_started; then
+            echo '::error::Return an explicit status, such as return 0 or return 1.'
+            exit 1
+          fi
+      - name: Run ShellCheck
+        run: |
+          pipx run --spec shellcheck-py==0.11.0.1 shellcheck \
+            setup.sh set-tokens.sh start.sh unraid-plugin/scripts/* unraid-plugin/event/docker_started
+      - name: Check whitespace
+        # The upstream license text ends with a blank line.
+        run: git diff --check "$(git hash-object -t tree /dev/null)" HEAD -- . ':!LICENSE'
       - name: Check PHP syntax
         run: |
           for file in unraid-plugin/include/*.php tests/*.php; do
             php -l "$file"
           done
       - name: Check the package and controller
-        run: python3 -m unittest discover -s tests -v
+        working-directory: tests
+        run: |
+          # Each test module uses its own temporary folders, so four modules run at a time.
+          status=0
+          printf '%s\n' test_*.py | xargs -P 4 -I '{}' \
+            sh -c 'python3 -m unittest -v "${1%.py}" > "$RUNNER_TEMP/$1.log" 2>&1' sh '{}' || status=$?
+          cat "$RUNNER_TEMP"/test_*.py.log
+          exit "$status"
       - name: Build the plugin
         run: python3 tools/build-unraid-plugin.py --repository "$GITHUB_REPOSITORY"
