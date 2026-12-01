@@ -1,6 +1,8 @@
 #!/bin/bash
 
 restore_status_file="$upgrade_dir/restore-status.json"
+# Each folder a restore moves aside keeps a record of where it came from.
+restore_preserved_record=.fluxer-preserved.json
 
 valid_restore_id() { [[ "$1" =~ ^backup-[A-Za-z0-9]{6}$ ]]; }
 
@@ -46,24 +48,110 @@ restore_backup_project() {
   printf '%s\n' "$backup"
 }
 
+restore_nas_addresses() { ip -4 -o addr show 2>/dev/null || true; }
+
+# Prints why a backup cannot start on this NAS. Compose binds the call ports to its saved LAN address.
+restore_address_error() {
+  local address
+  address=$(env_value FLUXER_NAS_IP "$1/.env") || address=''
+  if [[ ! "$address" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+    printf '%s' 'This backup has no valid LAN address. Use the manual restore guide.'
+  elif [[ "$2" != *" inet $address/"* ]]; then
+    printf 'This backup uses the LAN address %s. This NAS does not have that address. Use the manual restore guide.' "$address"
+  fi
+  return 0
+}
+
+restore_device() {
+  if [[ "$OSTYPE" == linux* ]]; then
+    stat -c '%d' -- "$1" 2>/dev/null
+  else
+    stat -f '%d' -- "$1" 2>/dev/null
+  fi
+}
+
+restore_separate_mount() {
+  local device parent_device
+  if command -v mountpoint >/dev/null && mountpoint -q -- "$1" 2>/dev/null; then return 0; fi
+  device=$(restore_device "$1") || return 1
+  parent_device=$(restore_device "$(dirname -- "$1")") || return 1
+  [[ "$device" != "$parent_device" ]]
+}
+
+# Prints why the restore cannot rename the project folders, such as a project folder that is its own dataset.
+restore_rename_error() {
+  local path relative candidate
+  local -a candidates
+  path=$(project_real_path) || path=$project_dir
+  candidates=("$path" "$path-upgrades")
+  if [[ "$path" == "$upgrade_mount_root/user/"* ]]; then
+    # A user share passes renames to the pool or disk that holds each folder.
+    relative=${path#"$upgrade_mount_root/user/"}
+    for candidate in "$upgrade_mount_root"/*/"$relative" "$upgrade_mount_root"/*/"$relative-upgrades"; do
+      case "${candidate#"$upgrade_mount_root/"}" in user/*|user0/*|disks/*|remotes/*|addons/*|rootshare/*) continue ;; esac
+      candidates+=("$candidate")
+    done
+  fi
+  for candidate in "${candidates[@]}"; do
+    if [[ -d "$candidate" ]] && restore_separate_mount "$candidate"; then
+      printf '%s' 'The project or backup folder is a separate file system, such as a ZFS dataset. The restore cannot move it. Use the manual restore guide.'
+      return 0
+    fi
+  done
+  return 0
+}
+
 restore_backup_records() {
-  local directory backup id release stamp
+  local directory backup id release stamp addresses reason
   upgrade_dir_is_private || return 0
+  addresses=$(restore_nas_addresses)
   for directory in "$upgrade_dir"/backup-*; do
     id=${directory##*/}
     backup=$(restore_backup_project "$id") || continue
     release=$(release_version "$backup/UPSTREAM.json") || continue
     stamp=$(restore_path_timestamp "$directory") || continue
     [[ "$stamp" =~ ^[0-9]+$ ]] || continue
-    jq -nc --arg id "$id" --arg release "$release" --argjson stamp "$stamp" \
-      '{id: $id, release: $release, created_at: ($stamp | todateiso8601)}'
+    reason=$(restore_address_error "$backup" "$addresses")
+    jq -nc --arg id "$id" --arg release "$release" --argjson stamp "$stamp" --arg reason "$reason" '
+      {id: $id, release: $release, created_at: ($stamp | todateiso8601),
+       available: ($reason == ""), reason: ($reason | select(length > 0) // null)}'
+  done
+}
+
+# Lists the projects that restores moved aside. Restores never delete them.
+restore_preserved_records() {
+  local directory record stamp details
+  upgrade_dir_is_private || return 0
+  for directory in "$upgrade_dir"/displaced-??????; do
+    [[ -d "$directory" && ! -L "$directory" && -d "$directory/project" && ! -L "$directory/project" ]] || continue
+    stamp=$(restore_path_timestamp "$directory") || continue
+    [[ "$stamp" =~ ^[0-9]+$ ]] || continue
+    record="$directory/$restore_preserved_record"
+    details='{}'
+    if retention_private_file "$record"; then
+      details=$(jq -ce 'select(type == "object")' "$record" 2>/dev/null) || details='{}'
+    fi
+    jq -nc --arg path "$directory/project" --argjson stamp "$stamp" --argjson details "$details" '
+      def backup_id: strings | select(test("^backup-[A-Za-z0-9]{6}$"));
+      {path: $path,
+       origin: (($details.origin | strings |
+         select(. == "restore" or . == "failed_restore" or . == "failed_upgrade" or . == "recovery")) // "unknown"),
+       restore_id: (($details.restore_id | backup_id) // null),
+       replaced_id: (($details.replaced_id | backup_id) // null),
+       created_at: ((($details.created_at | numbers | select(. >= 0) | floor) // $stamp) | todateiso8601)}'
   done
 }
 
 restore_info() {
-  local previous state phase message backups available=false locked=false
+  local previous state phase message backups preserved rename_error marker available=false locked=false
   if ! command -v jq >/dev/null; then
     printf '%s\n' '{"backups":[],"available":false,"state":"unavailable","message":"Restore requires jq."}'
+    return 0
+  fi
+  if [[ -e "$upgrade_dir" || -L "$upgrade_dir" ]] && ! upgrade_dir_is_private; then
+    jq -n --arg message "The backup folder $upgrade_dir must belong to root and use mode 700. Fix its permissions to see the backups." '
+      {backups: [], preserved_projects: [], available: false, state: "unavailable", message: $message,
+       phase: null, request_id: null, preserved: null, selected_id: null}'
     return 0
   fi
   previous=$(upgrade_previous_status "$restore_status_file")
@@ -77,16 +165,26 @@ restore_info() {
   phase=$(jq -r '.phase // ""' <<< "$previous")
   message=$(jq -r '.message // ""' <<< "$previous")
   backups=$(restore_backup_records | jq -cs 'sort_by(.created_at, .id) | reverse | .[:100]')
+  preserved=$(restore_preserved_records | jq -cs 'sort_by(.created_at, .path) | reverse | .[:100]')
+  marker='{}'
+  if upgrade_pending; then marker=$(upgrade_pending_record); fi
 
   if [[ "$locked" == true && "$state" == running ]]; then
     :
-  elif [[ "$locked" == true && "$state" == completed ]] && upgrade_pending; then
+  elif [[ "$locked" == true && "$state" == completed ]] && upgrade_pending &&
+    jq -e --argjson status "$previous" '. == {} or (.operation == "restore" and .request_id == $status.request_id)' <<< "$marker" >/dev/null; then
     state=running
     phase=finishing
     message='Saving the restore result.'
   else
-    if [[ "$backups" != '[]' ]]; then available=true; fi
-    if [[ "$state" == running ]] && upgrade_pending; then
+    rename_error=$(restore_rename_error)
+    if [[ -z "$rename_error" ]] && jq -e 'any(.[]; .available)' <<< "$backups" >/dev/null; then available=true; fi
+    if [[ "$state" == running ]] && upgrade_pending && [[ $(jq -r '.operation // ""' <<< "$marker") == upgrade ]]; then
+      # The restore takes over the recovery marker before it changes the project.
+      state=failed
+      phase=''
+      message='The restore was interrupted before it changed the project. Retry the restore.'
+    elif [[ "$state" == running ]] && upgrade_pending; then
       state=interrupted
       phase=recovery
       message='The restore was interrupted. Review the preserved project and retry with a complete backup.'
@@ -99,16 +197,27 @@ restore_info() {
       if [[ "$available" == true ]]; then
         state=ready
         message='Select a backup to restore its Fluxer release and data.'
+      elif [[ "$backups" != '[]' ]]; then
+        state=unavailable
+        message='No backup can start on this NAS. The list shows the reason for each backup.'
       else
         state=idle
         message='No local Fluxer deployment backups are available.'
       fi
     fi
+    if [[ -n "$rename_error" && "$backups" != '[]' ]]; then
+      if [[ "$phase" == recovery ]]; then
+        message="$message $rename_error"
+      else
+        state=unavailable
+        message=$rename_error
+      fi
+    fi
   fi
 
-  jq -n --argjson backups "$backups" --argjson available "$available" --argjson previous "$previous" \
-    --arg state "$state" --arg phase "$phase" --arg message "$message" '
-    {backups: $backups, available: $available, state: $state, message: $message,
+  jq -n --argjson backups "$backups" --argjson preserved_projects "$preserved" --argjson available "$available" \
+    --argjson previous "$previous" --arg state "$state" --arg phase "$phase" --arg message "$message" '
+    {backups: $backups, preserved_projects: $preserved_projects, available: $available, state: $state, message: $message,
      phase: ($phase | select(length > 0) // null), request_id: ($previous.request_id // null),
      preserved: ($previous.preserved // null), selected_id: ($previous.selected_id // null)}'
 }
@@ -164,25 +273,63 @@ stop_restore_containers() {
 }
 
 cleanup_restore() {
-  local code=$1
+  local code=$1 message
   trap - EXIT
   set +e
   if (( code != 0 )); then
+    if [[ -n "$restore_preserved" && ! -d "$restore_preserved" ]]; then restore_preserved=''; fi
     if [[ "$restore_swap_started" == true ]]; then
-      if [[ "$restore_launch_started" == true ]]; then stop_restore_containers; fi
-      if [[ ! -d "$restore_preserved" ]]; then restore_preserved=''; fi
-      write_restore_status failed recovery "$upgrade_failure Check the preserved project and retry with a complete backup."
+      message="$upgrade_failure Check the preserved project and retry with a complete backup."
+      if [[ "$restore_launch_started" == true ]] && ! stop_restore_containers; then
+        message="$message $upgrade_containers_warning"
+      fi
+      write_restore_status failed recovery "$message"
     else
-      if [[ "$restore_created_pending" == true ]]; then rm -f -- "$upgrade_pending_file"; fi
+      if [[ "$restore_created_pending" == true ]]; then
+        rm -f -- "$upgrade_pending_file"
+      elif [[ -n "$restore_previous_marker" ]]; then
+        # The project did not change. Give the recovery marker back to the operation that set it.
+        replace_pending_marker "$restore_previous_marker"
+      fi
       if [[ "$restore_stop_started" == true ]] && ! upgrade_pending; then
         upgrade_failure="$upgrade_failure Select Start Fluxer to resume the original project."
       fi
-      write_restore_status failed "$restore_phase" "$upgrade_failure"
+      if upgrade_pending && [[ $(upgrade_pending_owner) == restore ]]; then
+        # An earlier restore changed the project, and it still needs recovery.
+        write_restore_status failed recovery "$upgrade_failure The project still needs recovery. Retry the restore with a complete backup."
+      else
+        write_restore_status failed "$restore_phase" "$upgrade_failure"
+      fi
     fi
   fi
   if [[ -n "$restore_stage" ]]; then rm -rf -- "$restore_stage"; fi
-  if [[ -n "$restore_displaced" && ! -e "$restore_displaced/project" ]]; then rmdir -- "$restore_displaced"; fi
+  if [[ -n "$restore_displaced" && ! -e "$restore_displaced/project" ]]; then
+    rm -f -- "$restore_displaced/$restore_preserved_record"
+    rmdir -- "$restore_displaced"
+  fi
   exit "$code"
+}
+
+# Records where the project that this restore moves aside came from.
+write_preserved_record() {
+  local origin=restore replaced='' previous now
+  if upgrade_pending; then
+    previous=$(upgrade_pending_record)
+    case $(jq -r '.operation // ""' <<< "$previous") in
+      restore)
+        origin=failed_restore
+        replaced=$(jq -r '.selected_id // ""' <<< "$previous")
+        valid_restore_id "$replaced" || replaced='' ;;
+      upgrade) origin=failed_upgrade ;;
+      *) origin=recovery ;;
+    esac
+  fi
+  now=$(date +%s) || return 1
+  [[ "$now" =~ ^[0-9]+$ ]] || return 1
+  jq -nc --arg origin "$origin" --arg restore_id "$restore_id" --arg replaced_id "$replaced" --argjson created_at "$now" '
+    {schema: 1, origin: $origin, restore_id: $restore_id,
+     replaced_id: ($replaced_id | select(length > 0) // null), created_at: $created_at}' \
+    > "$restore_displaced/$restore_preserved_record"
 }
 
 check_staged_restore() {
@@ -211,7 +358,7 @@ check_staged_restore() {
 }
 
 run_restore() {
-  local backup stage path
+  local backup stage path error marker
   local candidate_args=(--project-directory "$project_dir")
   restore_id=$1
   restore_request_id=${2:-}
@@ -229,6 +376,7 @@ run_restore() {
   restore_stage=''
   restore_displaced=''
   restore_preserved=''
+  restore_previous_marker=''
   restore_created_pending=false
   restore_stop_started=false
   restore_swap_started=false
@@ -240,6 +388,10 @@ run_restore() {
   trap 'exit 143' HUP TERM
   write_restore_status running checking 'Checking the selected backup.'
   backup=$(restore_backup_project "$restore_id") || upgrade_fail 'The selected backup is missing or does not have safe permissions.'
+  error=$(restore_address_error "$backup" "$(restore_nas_addresses)")
+  [[ -z "$error" ]] || upgrade_fail "$error"
+  error=$(restore_rename_error)
+  [[ -z "$error" ]] || upgrade_fail "$error"
   remove_interrupted_copies
   check_copy_space "$backup" 'The restore copy'
   restore_stage=$(mktemp -d "$upgrade_dir/.restore-stage-XXXXXX") || upgrade_fail 'Cannot create the restore staging folder.'
@@ -276,11 +428,20 @@ run_restore() {
   stop_restore_containers || upgrade_fail 'Cannot stop all Fluxer containers. Check their status before retrying.'
   auto_upgrade_disable_for_restore
 
-  if [[ -n "$restore_displaced" ]]; then restore_preserved="$restore_displaced/project"; fi
+  if [[ -n "$restore_displaced" ]]; then
+    write_preserved_record || upgrade_fail 'Cannot record where the current project came from.'
+    restore_preserved="$restore_displaced/project"
+  fi
+  marker=$(pending_marker_record restore "$restore_request_id" "$restore_id") ||
+    upgrade_fail 'Cannot reserve the restore recovery marker.'
   # Until this marker exists, an interruption leaves the original project ready to start.
   if ! upgrade_pending; then
-    (set -o noclobber; : > "$upgrade_pending_file") || upgrade_fail 'Cannot reserve the restore recovery marker.'
+    (set -o noclobber; printf '%s\n' "$marker" > "$upgrade_pending_file") || upgrade_fail 'Cannot reserve the restore recovery marker.'
     restore_created_pending=true
+  else
+    # The restore now owns the recovery of the project.
+    restore_previous_marker=$(upgrade_pending_record)
+    replace_pending_marker "$marker" || upgrade_fail 'Cannot reserve the restore recovery marker.'
   fi
   write_restore_status running swapping 'Restoring the selected release and its data.'
   sync_upgrade_storage "$upgrade_dir"

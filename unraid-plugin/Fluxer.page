@@ -74,7 +74,10 @@ Markdown="false"
     <p id="fluxer-restore-message" role="status"></p>
     <dl><dt><label for="fluxer-restore-select">Backup:</label></dt><dd><select id="fluxer-restore-select" disabled></select></dd></dl>
     <dl><dt></dt><dd><input id="fluxer-restore-button" type="button" value="Restore backup" data-fluxer-action disabled></dd></dl>
-    <dl id="fluxer-restore-preserved-row" hidden><dt>Previous project:</dt><dd><code id="fluxer-restore-preserved"></code></dd></dl>
+    <dl id="fluxer-restore-preserved-row" hidden><dt>Preserved projects:</dt><dd>
+      <ul id="fluxer-restore-preserved"></ul>
+      <p>A restore moves the project it replaces to one of these folders. Fluxer never deletes them. Delete a folder yourself when you no longer need its data.</p>
+    </dd></dl>
   </div>
   <form id="fluxer-retention" hidden>
     <table class="unraid"><thead><tr><td>Backup retention</td></tr></thead></table>
@@ -82,6 +85,7 @@ Markdown="false"
       <input id="fluxer-retention-days" name="days" type="number" min="0" max="3650" step="1" required disabled>
       <p>Use 0 to keep all backups. Cleanup runs daily at 04:15 in the NAS time zone.</p>
       <p>Cleanup keeps the newest complete backup, older backups without a completion record, and projects preserved by a restore.</p>
+      <p>Cleanup logs each removed backup and each skipped run in /var/log/fluxer-unraid.log.</p>
     </dd></dl>
     <dl><dt></dt><dd><input id="fluxer-retention-save" type="submit" value="Save retention" data-fluxer-action disabled></dd></dl>
   </form>
@@ -145,6 +149,17 @@ Markdown="false"
   function setRestoreControls() {
     restoreSelect.disabled = busy || !ready || restore.available !== true;
     restoreButton.disabled = restoreSelect.disabled || !restoreSelect.value;
+  }
+  function preservedOrigin(project) {
+    var restored = text(project.restore_id) || 'a backup';
+    switch (project.origin) {
+      case 'restore': return 'In use before the restore of ' + restored;
+      case 'failed_restore':
+        return 'Failed restore of ' + (text(project.replaced_id) || 'a backup') + ', replaced by the restore of ' + restored;
+      case 'failed_upgrade': return 'Failed upgrade, replaced by the restore of ' + restored;
+      case 'recovery': return 'Project that needed recovery, replaced by the restore of ' + restored;
+      default: return 'Moved aside by an earlier restore';
+    }
   }
   function setBusy(value) {
     busy = value;
@@ -210,18 +225,29 @@ Markdown="false"
   }
   function renderRestore() {
     var backups = restore.backups || [];
-    document.getElementById('fluxer-restore').hidden =
-      !configured && backups.length === 0 && !restore.request_id && !needsRecovery(restore) && !needsRecovery(upgrade);
+    var preserved = Array.isArray(restore.preserved_projects) ? restore.preserved_projects : [];
+    document.getElementById('fluxer-restore').hidden = !configured && backups.length === 0 && preserved.length === 0 &&
+      !restore.request_id && !needsRecovery(restore) && !needsRecovery(upgrade);
     renderOperationMessage('fluxer-restore-message', restore);
-    var preserved = text(restore.preserved);
-    document.getElementById('fluxer-restore-preserved').textContent = preserved;
-    document.getElementById('fluxer-restore-preserved-row').hidden = !preserved;
+    document.getElementById('fluxer-restore-preserved').replaceChildren(...preserved.map(function (project) {
+      var item = document.createElement('li');
+      var path = document.createElement('code');
+      path.textContent = text(project.path);
+      item.append(path, ' · ' + preservedOrigin(project) + ' · ' + text(project.created_at));
+      return item;
+    }));
+    document.getElementById('fluxer-restore-preserved-row').hidden = preserved.length === 0;
     var selected = restoreSelect.value;
     var options = backups.map(function (backup) {
-      return new Option('Fluxer ' + backup.release + ' · ' + backup.created_at, backup.id);
+      var label = 'Fluxer ' + backup.release + ' · ' + backup.created_at;
+      var option = new Option(backup.available === true ? label : label + ' · ' + (text(backup.reason) || 'Unavailable'), backup.id);
+      option.disabled = backup.available !== true;
+      return option;
     });
     restoreSelect.replaceChildren(new Option('Select a backup', ''), ...options);
-    restoreSelect.value = backups.some(function (backup) { return backup.id === selected; }) ? selected : '';
+    restoreSelect.value = backups.some(function (backup) {
+      return backup.id === selected && backup.available === true;
+    }) ? selected : '';
   }
   async function refreshStatus() {
     if (submitting) { return; }
@@ -363,7 +389,7 @@ Markdown="false"
   restoreButton.addEventListener('click', function () {
     if (restoreButton.disabled) { return; }
     var backup = restore.backups.find(function (option) { return option.id === restoreSelect.value; });
-    if (!backup) { return; }
+    if (!backup || backup.available !== true) { return; }
     var prompt = 'Restore this Fluxer backup?\n\nFluxer ' + backup.release + ' · ' + backup.created_at + '\n\n' +
       'Fluxer will be offline during the restore. ' +
       'The restore removes data created after this backup from the active instance. ' +

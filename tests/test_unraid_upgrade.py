@@ -53,9 +53,11 @@ elif args[:2] == ['ps', '-a']:
         filenames = os.environ['FAKE_COMPOSE_FILES'].split(':')
         print('mockid|' + ','.join(str(project / name) for name in filenames))
     else:
-        print(project)
+        print(os.environ.get('FAKE_PROJECT_OWNER', str(project)))
 elif args[0] == 'ps' or args[:2] == ['volume', 'ls']:
-    if args[0] == 'ps' and os.environ.get('FAKE_STILL_RUNNING') == '1':
+    started = os.environ.get('FAKE_RUNNING_AFTER_UP') == '1' and any(
+        '"up"' in line for line in Path(os.environ['FAKE_DOCKER_LOG']).read_text().splitlines())
+    if args[0] == 'ps' and (os.environ.get('FAKE_STILL_RUNNING') == '1' or started):
         print('0123456789ab')
 elif args[:2] == ['compose', 'version']:
     print('2.40.0')
@@ -453,10 +455,42 @@ class UnraidUpgradeTests(UnraidUpgradeFixture, unittest.TestCase):
         status = self.info()
         self.assertFalse(status["available"])
         self.assertEqual(status["phase"], "recovery")
+        self.assertNotIn("may still run", status["message"])
+        marker = json.loads((self.backups / "pending").read_text())
+        self.assertEqual(marker["operation"], "upgrade")
         self.assertEqual(self.upgrade_commands()[-3:], ["stop", "up", "stop"])
-        self.assertNotEqual(self.call("start").returncode, 0)
+        start = self.call("start")
+        self.assertNotEqual(start.returncode, 0)
+        self.assertIn("An upgrade needs recovery.", start.stderr)
         self.call("autostart")
         self.assertEqual(self.upgrade_commands().count("up"), 1)
+
+    def test_containers_left_running_after_a_health_failure_are_reported(self):
+        self.env["FAKE_HEALTH_FAIL"] = "1"
+        self.env["FAKE_RUNNING_AFTER_UP"] = "1"
+        self.assertNotEqual(self.call("upgrade", TARGET).returncode, 0)
+        status = self.info()
+        self.assertEqual(status["phase"], "recovery")
+        self.assertTrue(status["message"].startswith("The new release did not start"), status["message"])
+        self.assertIn("Some Fluxer containers may still run. Stop them in the Docker tab.", status["message"])
+
+    def test_check_failure_reason_is_saved_in_the_upgrade_status(self):
+        ip = self.base / "bin" / "ip"
+        original_ip = ip.read_text()
+        self.write_executable(ip, "#!/bin/sh\necho '2: br0 inet 192.168.1.20/24 scope global br0'\n")
+        result = self.call("upgrade", TARGET)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("The saved LAN address must belong to this NAS.", result.stderr)
+        status = self.info()
+        self.assertEqual(status["state"], "failed")
+        self.assertEqual(status["message"], "The saved LAN address must belong to this NAS.")
+
+        self.write_executable(ip, original_ip)
+        self.env["FAKE_PROJECT_OWNER"] = str(self.base / "unrelated-project")
+        self.assertNotEqual(self.call("upgrade", TARGET).returncode, 0)
+        self.assertIn("Another Fluxer Compose project exists.", self.info()["message"])
+        self.assertNotIn("stop", self.upgrade_commands())
+        self.assert_files(self.project, {**self.original, **self.preserved})
 
     def test_stale_running_status_with_pending_marker_requires_recovery(self):
         self.env["FAKE_HEALTH_FAIL"] = "1"
