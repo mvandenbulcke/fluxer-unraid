@@ -1,4 +1,5 @@
 import base64
+import datetime
 import fcntl
 import gzip
 import hashlib
@@ -37,6 +38,19 @@ LEGACY_INGRESS = gzip.decompress(base64.b64decode(
     b"hi7sv7OnT5RP4fohgDLQIJnFln2hXdc88QPF4yDCCPPPsrhA6v7/h1Lzlnk7FuclTXPieMenDeywbaRvm7rVDzHO"
     b"DWdLLypSF72+iejVND0EjtlY8GV9jTCw2Vx66nnvx8ZFo86vsXZhu0gCOTcJ3oDIWRtHePoXRAlxVW4LAAA="
 ))
+BETA4_INGRESS = LEGACY_INGRESS.replace(
+    b"      - --certificatesresolvers.dns-cloudflare.acme.dnschallenge.resolvers=1.1.1.1:53,1.0.0.1:53\n",
+    b"      - --certificatesresolvers.dns-cloudflare.acme.dnschallenge.resolvers=1.1.1.1:53,1.0.0.1:53\n"
+    b"      - --certificatesresolvers.dns-cloudflare.acme.dnschallenge.propagation.disableanschecks=true\n"
+    b"      - --certificatesresolvers.dns-cloudflare.acme.dnschallenge.propagation.requireallrns=true\n",
+)
+# Beta 5 and later, until Traefik moved to the file provider.
+BETA5_INGRESS = BETA4_INGRESS.replace(
+    b"      CF_DNS_API_TOKEN_FILE: /run/secrets/cloudflare-dns-token\n",
+    b"      CF_DNS_API_TOKEN_FILE: /run/secrets/cloudflare-dns-token\n"
+    b"      CLOUDFLARE_PROPAGATION_TIMEOUT: \"3600\"\n"
+    b"      CLOUDFLARE_POLLING_INTERVAL: \"10\"\n",
+)
 REQUEST_ID = "0123456789abcdef0123456789abcdef"
 ISO_TIME = re.compile(r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
 LOG_LINE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} (Start|Stop|Automatic start): ", re.MULTILINE)
@@ -468,16 +482,21 @@ esac
         )
 
     def test_start_atomically_updates_beta4_ingress_and_preserves_instance_data(self):
-        beta4_ingress = LEGACY_INGRESS.replace(
-            b"      - --certificatesresolvers.dns-cloudflare.acme.dnschallenge.resolvers=1.1.1.1:53,1.0.0.1:53\n",
-            b"      - --certificatesresolvers.dns-cloudflare.acme.dnschallenge.resolvers=1.1.1.1:53,1.0.0.1:53\n"
-            b"      - --certificatesresolvers.dns-cloudflare.acme.dnschallenge.propagation.disableanschecks=true\n"
-            b"      - --certificatesresolvers.dns-cloudflare.acme.dnschallenge.propagation.requireallrns=true\n",
-        )
         self.assert_ingress_upgrade_preserves_instance_data(
-            beta4_ingress,
+            BETA4_INGRESS,
             "496889bf2a90d982a39d100ad46b00e685467bd8c5d61de6ce9622feee9f060c",
         )
+
+    def test_start_replaces_the_docker_socket_ingress_with_the_file_provider(self):
+        # Beta 5 gave Traefik the Docker socket. Start installs the bundled file, which has no socket.
+        self.assertIn(b"source: /var/run/docker.sock\n", BETA5_INGRESS)
+        self.assert_ingress_upgrade_preserves_instance_data(
+            BETA5_INGRESS,
+            "fd605c33a3fe50f6bf670c73be3952f4714c691cad433cb6eedd61ca0a7a94e8",
+        )
+        installed = (self.project / "compose.ingress.yml").read_bytes()
+        self.assertNotIn(b"docker.sock", installed)
+        self.assertIn(b"--providers.file.filename=/etc/traefik/dynamic.yml", installed)
 
     def test_custom_ingress_prevents_start_without_overwrite(self):
         self.prepare()
@@ -657,6 +676,150 @@ esac
         result = self.call("autostart")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.docker_log().count("compose up -d\n"), 2)
+
+    def write_certificate(self, days, domain="chat.example.com"):
+        """Save a self-signed certificate that ends after the given days, as Traefik stores it in acme.json."""
+        work = self.base / "ca"
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir()
+        (work / "ca.cnf").write_text(
+            "[ca]\ndefault_ca = test\n[test]\ndatabase = index.txt\nnew_certs_dir = .\nserial = serial\n"
+            "default_md = sha256\npolicy = anything\n[anything]\ncommonName = supplied\n")
+        (work / "index.txt").write_text("")
+        (work / "serial").write_text("01\n")
+        now = datetime.datetime.now(datetime.timezone.utc)
+        start = (now - datetime.timedelta(days=100)).strftime("%Y%m%d%H%M%SZ")
+        end = now + datetime.timedelta(days=days)
+        for command in (
+            ["openssl", "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+             "-keyout", "key.pem", "-out", "request.csr", "-subj", f"/CN={domain}"],
+            ["openssl", "ca", "-batch", "-config", "ca.cnf", "-selfsign", "-keyfile", "key.pem", "-in", "request.csr",
+             "-out", "cert.pem", "-notext", "-startdate", start, "-enddate", end.strftime("%Y%m%d%H%M%SZ")],
+        ):
+            result = subprocess.run(command, cwd=work, capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        key = base64.b64encode((work / "key.pem").read_bytes()).decode()
+        acme = self.project / "data/traefik-acme/acme.json"
+        acme.write_text(json.dumps({"dns-cloudflare": {
+            "Account": {"Email": "admin@example.com", "PrivateKey": key},
+            "Certificates": [{
+                "domain": {"main": domain},
+                "certificate": base64.b64encode((work / "cert.pem").read_bytes()).decode(),
+                "key": key,
+                "Store": "default",
+            }],
+        }}))
+        acme.chmod(0o600)
+        return key, end.strftime("%b %e %H:%M:%S %Y GMT")
+
+    def status_lines(self):
+        result = self.call("status")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.splitlines()
+
+    def test_status_reports_certificate_expiry_without_key_material(self):
+        self.prepare()
+        self.assertIn("No certificate for chat.example.com yet. Traefik requests it after Fluxer starts.", self.status_lines())
+        key, end = self.write_certificate(60)
+        status = self.call("status")
+        self.assertIn(f"The certificate for chat.example.com is valid until {end}.\n", status.stdout)
+        self.assertNotIn(key, status.stdout + status.stderr)
+        self.assertNotIn("PRIVATE KEY", status.stdout + status.stderr)
+        self.assertNotIn("BEGIN CERTIFICATE", status.stdout)
+        _, end = self.write_certificate(5)
+        self.assertIn(f"The certificate for chat.example.com expires on {end}. Its renewal may be failing. "
+                      "Check the traefik container log.", self.status_lines())
+        _, end = self.write_certificate(-2)
+        self.assertIn(f"The certificate for chat.example.com expired on {end}. Check the traefik container log.",
+                      self.status_lines())
+        self.write_certificate(60, domain="other.example.com")
+        self.assertIn("No certificate for chat.example.com yet. Traefik requests it after Fluxer starts.", self.status_lines())
+        (self.project / "data/traefik-acme/acme.json").write_text("not json")
+        self.assertIn("Cannot read the certificate for chat.example.com.", self.status_lines())
+
+    def test_daily_certificate_check_alerts_only_for_a_running_fluxer_with_an_expiring_certificate(self):
+        notify = self.base / "notify"
+        notify.write_text("#!/bin/sh\nprintf '%s|' \"$@\" >> \"$FAKE_NOTIFY_LOG\"\necho >> \"$FAKE_NOTIFY_LOG\"\n")
+        notify.chmod(0o755)
+        alerts = self.base / "notify.log"
+        self.env.update(FLUXER_NOTIFY_SCRIPT=str(notify), FAKE_NOTIFY_LOG=str(alerts))
+        self.prepare()
+        self.tokens()
+        self.assertEqual(self.call("start").returncode, 0)
+        for days in (60, None):
+            with self.subTest(days=days):
+                if days is None:
+                    (self.project / "data/traefik-acme/acme.json").unlink()
+                else:
+                    self.write_certificate(days)
+                result = self.call("certificate_check")
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+                self.assertFalse(alerts.exists())
+
+        key, end = self.write_certificate(5)
+        result = self.call("certificate_check")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(result.stdout, r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} Certificate check: The certificate "
+                         r"for chat\.example\.com expires on ")
+        self.assertEqual(alerts.read_text(), (
+            "-e|Fluxer|-s|Fluxer certificate expires soon|-d|"
+            f"The certificate for chat.example.com expires on {end}. Its renewal may be failing. "
+            "Check the traefik container log.|-i|alert|\n"))
+        self.assertNotIn(key, result.stdout + alerts.read_text())
+
+        self.write_certificate(-1)
+        self.assertEqual(self.call("certificate_check").returncode, 0)
+        self.assertIn("|Fluxer certificate expired|", alerts.read_text().splitlines()[1])
+
+        alerts.unlink()
+        self.assertEqual(self.call("stop").returncode, 0)
+        result = self.call("certificate_check")
+        self.assertEqual((result.returncode, result.stdout), (0, ""))
+        self.assertFalse(alerts.exists(), "A user stop also stops the daily alerts")
+
+    def use_mount_root(self):
+        """Point FLUXER_DATA_DIR at a share in a fake /mnt and return that root."""
+        root = self.base / "mnt"
+        self.env["FLUXER_MOUNT_ROOT"] = str(root)
+        with (self.project / ".env").open("a") as env:
+            env.write(f"FLUXER_DATA_DIR='{root}/user/appdata/fluxer/data'\n")
+        return root
+
+    def test_status_shows_data_location_and_warns_about_array_disks(self):
+        self.prepare()
+        root = self.use_mount_root()
+        for place in ("user", "user0", "cache", "disk1"):
+            (root / place / "appdata/fluxer/data").mkdir(parents=True)
+        lines = self.status_lines()
+        self.assertEqual(lines[1:4], [
+            f"Data folder: {root}/user/appdata/fluxer/data (on cache, disk1)",
+            "Some Fluxer data is on array disks: disk1. Keep the appdata share on a pool. "
+            "Array disks are slower and can pause while they spin up.",
+            "Fluxer reads its data through the /mnt/user share file system. An exclusive appdata share on a pool is faster.",
+        ])
+
+        shutil.rmtree(root / "disk1")
+        lines = self.status_lines()
+        self.assertEqual(lines[1], f"Data folder: {root}/user/appdata/fluxer/data (on cache)")
+        self.assertFalse(any("array disks" in line for line in lines))
+        self.assertIn("Fluxer reads its data through the /mnt/user share file system. "
+                      "An exclusive appdata share on a pool is faster.", lines)
+
+    def test_status_accepts_an_exclusive_pool_share_without_warnings(self):
+        self.prepare()
+        root = self.use_mount_root()
+        (root / "cache/appdata/fluxer/data").mkdir(parents=True)
+        (root / "user").mkdir()
+        (root / "user/appdata").symlink_to(root / "cache/appdata")
+        lines = self.status_lines()
+        self.assertEqual(lines[1], f"Data folder: {root}/cache/appdata/fluxer/data")
+        self.assertFalse(any("array disks" in line or "/mnt/user" in line for line in lines))
+
+        (root / "disk2/fluxer").mkdir(parents=True)
+        with (self.project / ".env").open("a") as env:
+            env.write(f"FLUXER_DATA_DIR='{root}/disk2/fluxer'\n")
+        self.assertIn("Some Fluxer data is on array disks: disk2. Keep the appdata share on a pool. "
+                      "Array disks are slower and can pause while they spin up.", self.status_lines())
 
     def test_setup_compose_file_list_matches_the_guided_upgrade(self):
         # Upgrade, restore and retention accept only the list in upgrade.sh. setup.sh must write the same list.

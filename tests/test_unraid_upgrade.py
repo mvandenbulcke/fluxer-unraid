@@ -151,6 +151,41 @@ class UnraidUpgradeTests(UnraidUpgradeFixture, unittest.TestCase):
         self.call("autostart")
         self.assertEqual(self.upgrade_commands().count("up"), 1)
 
+    def image_removals(self):
+        return [command[3:] for command in self.docker_commands() if command[:3] == ["image", "rm", "--"]]
+
+    def test_successful_upgrade_removes_only_the_previous_release_images(self):
+        self.env["FAKE_STAGE_IMAGE"] = "fluxer/mock:next"
+        result = self.call("upgrade", TARGET)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        commands = self.docker_commands()
+        self.assertEqual(self.image_removals(), [["fluxer/mock"]])
+        removal = commands.index(["image", "rm", "--", "fluxer/mock"])
+        self.assertLess(max(index for index, command in enumerate(commands) if "up" in command), removal)
+        self.assertEqual(self.info()["state"], "completed")
+        self.assertFalse((self.backups / "pending").exists())
+
+    def test_image_removal_errors_do_not_fail_the_upgrade(self):
+        self.env["FAKE_STAGE_IMAGE"] = "fluxer/mock:next"
+        self.env["FAKE_IMAGE_RM_FAIL"] = "1"
+        result = self.call("upgrade", TARGET)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.image_removals(), [["fluxer/mock"]])
+        self.assertEqual(self.info()["state"], "completed")
+        self.assert_files(self.project, {**self.target, **self.preserved})
+
+    def test_failed_or_unchanged_upgrade_keeps_the_images(self):
+        self.env["FAKE_STAGE_IMAGE"] = "fluxer/mock:next"
+        self.env["FAKE_HEALTH_FAIL"] = "1"
+        self.assertNotEqual(self.call("upgrade", TARGET).returncode, 0)
+        self.assertEqual(self.image_removals(), [])
+
+        self.recover_manually()
+        del self.env["FAKE_HEALTH_FAIL"], self.env["FAKE_STAGE_IMAGE"]
+        result = self.call("upgrade", TARGET)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.image_removals(), [], "The new release still uses the same images")
+
     def test_containers_left_running_after_a_health_failure_are_reported(self):
         self.env["FAKE_HEALTH_FAIL"] = "1"
         self.env["FAKE_RUNNING_AFTER_UP"] = "1"

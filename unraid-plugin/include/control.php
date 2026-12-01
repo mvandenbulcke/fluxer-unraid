@@ -272,7 +272,7 @@ if ($action === 'configure') {
         reply(['ok' => false, 'message' => 'Enter a domain without a scheme, port, or path.'], 400);
     }
     if (!validEmail($email)) {
-        reply(['ok' => false, 'message' => 'Enter an email address for certificate notices.'], 400);
+        reply(['ok' => false, 'message' => 'Enter an email address for the certificate account.'], 400);
     }
     if (!validNasAddress($nas)) {
         reply(['ok' => false, 'message' => 'Enter the private IPv4 address of the NAS on your local network.'], 400);

@@ -1,16 +1,15 @@
 services:
   traefik:
-    image: traefik:v3.7.17
-    restart: unless-stopped
+    image: traefik:v3.7.17@sha256:f4bb143d1135a579b630ed491e17ec50f6f7c9c6a30585ff3d385471d2a86f5a
+    restart: ${FLUXER_RESTART_POLICY:-unless-stopped}
     security_opt:
       - no-new-privileges:true
     command:
       - --log.level=INFO
       - --api.dashboard=false
       - --ping=true
-      - --providers.docker=true
-      - --providers.docker.exposedbydefault=false
-      - --providers.docker.network=${TRAEFIK_NETWORK:-fluxer-proxy}
+      # Traefik reads one fixed route from a file. It has no access to the Docker socket.
+      - --providers.file.filename=/etc/traefik/dynamic.yml
       - --entrypoints.websecure.address=:443
       - --entrypoints.websecure.http.tls=true
       - --entrypoints.websecure.http.tls.certresolver=dns-cloudflare
@@ -30,11 +29,10 @@ services:
       CLOUDFLARE_POLLING_INTERVAL: "10"
     secrets:
       - cloudflare-dns-token
+    configs:
+      - source: traefik-dynamic
+        target: /etc/traefik/dynamic.yml
     volumes:
-      - type: bind
-        source: /var/run/docker.sock
-        target: /var/run/docker.sock
-        read_only: true
       - type: bind
         source: ${FLUXER_DATA_DIR:?Set FLUXER_DATA_DIR in .env}/traefik-acme
         target: /acme
@@ -43,8 +41,10 @@ services:
     networks:
       - proxy
       - tunnel
-    labels:
-      traefik.enable: "false"
+    deploy:
+      resources:
+        limits:
+          memory: ${FLUXER_TRAEFIK_MEMORY_LIMIT:-384mb}
     healthcheck:
       test: ["CMD", "traefik", "healthcheck", "--ping"]
       interval: 10s
@@ -54,12 +54,12 @@ services:
     logging:
       driver: json-file
       options:
-        max-size: 10m
-        max-file: "3"
+        max-size: ${FLUXER_LOG_MAX_SIZE:-10m}
+        max-file: "${FLUXER_LOG_MAX_FILE:-3}"
 
   cloudflared:
-    image: cloudflare/cloudflared:2026.10.3
-    restart: unless-stopped
+    image: cloudflare/cloudflared:2026.10.3@sha256:faa8e0a1475f137c910be6025f43c8e4092fdd35461b31e19fd1390657a1ff39
+    restart: ${FLUXER_RESTART_POLICY:-unless-stopped}
     user: "0:0"
     cap_drop:
       - ALL
@@ -75,16 +75,18 @@ services:
       - cloudflare-tunnel-token
     networks:
       - tunnel
-    labels:
-      traefik.enable: "false"
+    deploy:
+      resources:
+        limits:
+          memory: ${FLUXER_CLOUDFLARED_MEMORY_LIMIT:-256mb}
     depends_on:
       traefik:
         condition: service_healthy
     logging:
       driver: json-file
       options:
-        max-size: 10m
-        max-file: "3"
+        max-size: ${FLUXER_LOG_MAX_SIZE:-10m}
+        max-file: "${FLUXER_LOG_MAX_FILE:-3}"
 
 networks:
   proxy:
@@ -102,3 +104,23 @@ secrets:
     file: ./secrets/cloudflare-dns-token
   cloudflare-tunnel-token:
     file: ./secrets/cloudflare-tunnel-token
+
+# Traefik routes the domain to edge with this file. It ignores the Traefik labels on edge in compose.unraid.yml.
+configs:
+  traefik-dynamic:
+    content: |
+      http:
+        routers:
+          fluxer:
+            rule: Host(`${FLUXER_DOMAIN:?Set FLUXER_DOMAIN in .env}`)
+            entryPoints:
+              - websecure
+            service: fluxer
+            tls:
+              certResolver: dns-cloudflare
+        services:
+          fluxer:
+            loadBalancer:
+              passHostHeader: true
+              servers:
+                - url: http://edge:8080

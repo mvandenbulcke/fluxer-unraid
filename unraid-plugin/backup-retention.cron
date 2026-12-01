@@ -1,3 +1,4 @@
 # Fluxer maintenance
 0 4 * * * umask 077; /usr/local/emhttp/plugins/fluxer/scripts/fluxerctl auto_upgrade_run >> /var/log/fluxer-unraid.log 2>&1 < /dev/null
 15 4 * * * umask 077; /usr/local/emhttp/plugins/fluxer/scripts/fluxerctl retention_cleanup >> /var/log/fluxer-unraid.log 2>&1 < /dev/null
+30 4 * * * umask 077; /usr/local/emhttp/plugins/fluxer/scripts/fluxerctl certificate_check >> /var/log/fluxer-unraid.log 2>&1 < /dev/null

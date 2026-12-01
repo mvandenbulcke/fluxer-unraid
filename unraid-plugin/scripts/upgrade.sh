@@ -276,21 +276,31 @@ sync_upgrade_storage() {
   sync >/dev/null 2>&1 || upgrade_fail 'Cannot flush the project files to storage.'
 }
 
+# Prints each pool or array disk folder that holds part of a /mnt/user share folder, one per line.
+share_backing_folders() {
+  local relative candidate
+  [[ "$1" == "$upgrade_mount_root/user/"* ]] || return 0
+  relative=${1#"$upgrade_mount_root/user/"}
+  for candidate in "$upgrade_mount_root"/*/"$relative"; do
+    case "${candidate#"$upgrade_mount_root/"}" in user/*|user0/*|disks/*|remotes/*|addons/*|rootshare/*) continue ;; esac
+    [[ -d "$candidate" ]] || continue
+    printf '%s\n' "$candidate"
+  done
+  return 0
+}
+
 # Prints the free space in KiB where new files in a folder are stored.
 upgrade_free_space() {
-  local path relative candidate free lowest=''
+  local path candidate folders free lowest=''
   path=$(realpath -- "$1") || return 1
-  if [[ "$path" == "$upgrade_mount_root/user/"* ]]; then
-    # User shares report combined space. Check each pool or disk that holds the folder.
-    relative=${path#"$upgrade_mount_root/user/"}
-    for candidate in "$upgrade_mount_root"/*/"$relative"; do
-      case "${candidate#"$upgrade_mount_root/"}" in user/*|user0/*|disks/*|remotes/*|addons/*|rootshare/*) continue ;; esac
-      [[ -d "$candidate" ]] || continue
-      free=$(df -Pk -- "$candidate" | awk 'NR == 2 { print $4 }') || return 1
-      [[ "$free" =~ ^[0-9]+$ ]] || return 1
-      if [[ -z "$lowest" ]] || (( free < lowest )); then lowest=$free; fi
-    done
-  fi
+  # User shares report combined space. Check each pool or disk that holds the folder.
+  folders=$(share_backing_folders "$path") || return 1
+  while IFS= read -r candidate; do
+    [[ -n "$candidate" ]] || continue
+    free=$(df -Pk -- "$candidate" | awk 'NR == 2 { print $4 }') || return 1
+    [[ "$free" =~ ^[0-9]+$ ]] || return 1
+    if [[ -z "$lowest" ]] || (( free < lowest )); then lowest=$free; fi
+  done <<< "$folders"
   if [[ -z "$lowest" ]]; then
     lowest=$(df -Pk -- "$path" | awk 'NR == 2 { print $4 }') || return 1
   fi
@@ -412,6 +422,7 @@ check_local_upgrade_storage() {
   local config=$1 backing_root=${2:-$project_dir} volume device backing_device actual volume_names canonical
   local storage_keys='["edge-config","edge-data","media-proxy-tmp","meilisearch-data","nats-data","postgres-data","seaweedfs-data","valkey-data"]'
   # An exclusive share reaches the project through a symbolic link. Accept both paths.
+  # Ingress files before the Traefik file provider also mount the Docker socket.
   canonical=$(project_real_path) || upgrade_fail 'Cannot check the project folder.'
   if ! jq -e --arg root "$project_dir" --arg canonical "$canonical" --argjson keys "$storage_keys" '
     def in_project: . as $path | any($root, $canonical; . as $base | $path | startswith($base + "/"));
@@ -446,6 +457,16 @@ check_local_upgrade_storage() {
   done < <(jq -r '.volumes[] | [.name, .driver_opts.device] | @tsv' "$config")
 }
 
+# Removes the images that only the previous release used. Docker keeps an image that a container still uses.
+remove_previous_images() {
+  local image
+  while IFS= read -r image; do
+    [[ -n "$image" ]] || continue
+    docker image rm -- "$image" >/dev/null 2>&1 || true
+  done <<< "$upgrade_old_images"
+  return 0
+}
+
 install_upgrade_file() {
   local path=$1 temporary
   temporary=$(mktemp "$project_dir/.fluxer-upgrade-file-XXXXXX") || return 1
@@ -475,6 +496,7 @@ run_upgrade() {
   upgrade_backup=''
   upgrade_backup_dir=''
   upgrade_stage=''
+  upgrade_old_images=''
   upgrade_failure='The upgrade stopped because an operation failed.'
   upgrade_phase=checking
   upgrade_created_pending=false
@@ -534,6 +556,9 @@ run_upgrade() {
       upgrade_fail 'Select Start Fluxer to update the managed ingress file, then retry the upgrade.'
     upgrade_fail 'The bundled upgrade changes the Compose layout. Use the manual upgrade guide.'
   fi
+  upgrade_old_images=$(jq -nr --slurpfile current "$upgrade_stage/current.json" --slurpfile candidate "$upgrade_stage/candidate.json" '
+    ([$current[0].services[].image | strings] | unique) - [$candidate[0].services[].image | strings] | .[]') ||
+    upgrade_old_images=''
 
   write_upgrade_status running pulling 'Downloading the bundled images. The current stack can still run.'
   docker compose "${candidate_args[@]}" pull --policy missing >/dev/null 2>&1 ||
@@ -595,5 +620,7 @@ run_upgrade() {
   sync_upgrade_storage "$project_dir" "$upgrade_dir"
   rm -f -- "$upgrade_pending_file"
   sync >/dev/null 2>&1 || true
+  # A restore of an older backup downloads its images again.
+  remove_previous_images
   printf '%s\n' 'The Fluxer upgrade completed.'
 }

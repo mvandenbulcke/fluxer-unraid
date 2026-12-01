@@ -2,6 +2,7 @@ import fcntl
 import gzip
 import hashlib
 import io
+import json
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -503,11 +504,82 @@ class UnraidPackageTests(unittest.TestCase):
     def test_maintenance_jobs_append_to_the_private_log(self):
         jobs = [line for line in (ROOT / "unraid-plugin/backup-retention.cron").read_text().splitlines()
                 if line and not line.startswith("#")]
-        self.assertEqual(len(jobs), 2)
+        self.assertEqual([job.split()[-6] for job in jobs], ["auto_upgrade_run", "retention_cleanup", "certificate_check"])
         for job in jobs:
             with self.subTest(job=job):
                 self.assertIn(" umask 077; /usr/local/emhttp/plugins/fluxer/scripts/fluxerctl ", job)
                 self.assertTrue(job.endswith(" >> /var/log/fluxer-unraid.log 2>&1 < /dev/null"), job)
+
+    def test_ingress_routes_to_edge_without_the_docker_socket(self):
+        # Traefik faces the internet. It reads one fixed route from a file, not containers from Docker.
+        ingress = (ROOT / "compose.ingress.yml").read_text()
+        self.assertNotIn("docker.sock", ingress)
+        self.assertNotIn("--providers.docker", ingress)
+        self.assertIn("      - --providers.file.filename=/etc/traefik/dynamic.yml\n", ingress)
+        self.assertIn("    configs:\n      - source: traefik-dynamic\n        target: /etc/traefik/dynamic.yml\n", ingress)
+        route = ingress.split("\nconfigs:\n  traefik-dynamic:\n    content: |\n", 1)[1]
+        self.assertEqual(route, (
+            "      http:\n"
+            "        routers:\n"
+            "          fluxer:\n"
+            "            rule: Host(`${FLUXER_DOMAIN:?Set FLUXER_DOMAIN in .env}`)\n"
+            "            entryPoints:\n"
+            "              - websecure\n"
+            "            service: fluxer\n"
+            "            tls:\n"
+            "              certResolver: dns-cloudflare\n"
+            "        services:\n"
+            "          fluxer:\n"
+            "            loadBalancer:\n"
+            "              passHostHeader: true\n"
+            "              servers:\n"
+            "                - url: http://edge:8080\n"
+        ))
+
+    def test_compose_images_are_pinned_by_digest(self):
+        # A tag can move to another image. A digest names exactly one image index.
+        files = sorted(ROOT.glob("*.yml")) + sorted((ROOT / "voice").glob("*.yml"))
+        images = 0
+        for path in files:
+            for line in path.read_text().splitlines():
+                if line.strip().startswith("image:"):
+                    images += 1
+                    with self.subTest(path=path.name, line=line.strip()):
+                        self.assertRegex(line, r"@sha256:[0-9a-f]{64}\}?$")
+        self.assertGreater(images, 2)
+
+    def test_merged_compose_config_gives_traefik_no_docker_socket(self):
+        # Checks the real bundle files with Docker Compose. It needs no Docker daemon.
+        if shutil.which("docker") is None or shutil.which("openssl") is None or subprocess.run(
+                ["docker", "compose", "version"], capture_output=True, timeout=30).returncode != 0:
+            self.skipTest("This check needs Docker Compose and OpenSSL.")
+        project = self.base / "project"
+        project.mkdir()
+        for name in (*UPGRADE_PATHS, "setup.sh"):
+            shutil.copy2(ROOT / name, project / name)
+        setup = subprocess.run(["bash", "setup.sh", "chat.example.com", "admin@example.com", "192.168.1.10"],
+                               cwd=project, text=True, capture_output=True, timeout=60)
+        self.assertEqual(setup.returncode, 0, setup.stderr)
+        result = subprocess.run(["docker", "compose", "config", "--format", "json"],
+                                cwd=project, text=True, capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        config = json.loads(result.stdout)
+        sources = [volume.get("source") for service in config["services"].values() for volume in service.get("volumes", [])]
+        self.assertNotIn("/var/run/docker.sock", sources)
+        traefik = config["services"]["traefik"]
+        self.assertEqual([option for option in traefik["command"] if option.startswith("--providers.")],
+                         ["--providers.file.filename=/etc/traefik/dynamic.yml"])
+        self.assertEqual(traefik["configs"], [{"source": "traefik-dynamic", "target": "/etc/traefik/dynamic.yml"}])
+        route = config["configs"]["traefik-dynamic"]["content"]
+        self.assertIn("rule: Host(`chat.example.com`)", route)
+        self.assertIn("url: http://edge:8080", route)
+        for name in ("traefik", "cloudflared"):
+            with self.subTest(service=name):
+                service = config["services"][name]
+                self.assertRegex(service["image"], r"@sha256:[0-9a-f]{64}$")
+                self.assertTrue(service["deploy"]["resources"]["limits"]["memory"])
+                self.assertEqual(service["restart"], "unless-stopped")
+                self.assertEqual(service["logging"]["options"], {"max-size": "10m", "max-file": "3"})
 
     def test_generated_installer_and_remove_scripts_have_valid_bash_syntax(self):
         self.build_successfully()

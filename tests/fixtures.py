@@ -68,6 +68,8 @@ elif args[0] == 'ps' or args[:2] == ['volume', 'ls']:
         print('0123456789ab')
 elif args[:2] == ['compose', 'version']:
     print('2.40.0')
+elif args[:2] == ['image', 'rm']:
+    sys.exit(1 if os.environ.get('FAKE_IMAGE_RM_FAIL') == '1' else 0)
 elif args[0] != 'compose':
     sys.exit(91)
 elif 'config' in args:
@@ -76,6 +78,8 @@ elif 'config' in args:
         # Calls with -f read the staged release or backup. Calls without -f read the live project.
         if '-f' in args and os.environ.get('FAKE_STAGE_VOLUME_DRIFT') == '1':
             config['volumes']['postgres-data']['driver_opts']['device'] = '/unexpected/postgres-data'
+        if '-f' in args and os.environ.get('FAKE_STAGE_IMAGE'):
+            config['services']['api']['image'] = os.environ['FAKE_STAGE_IMAGE']
         if '-f' in args and os.environ.get('FAKE_STAGE_LAYOUT_DRIFT') == '1':
             config['services']['api']['ports'] = [{'target': 8080, 'published': '8080'}]
         if '-f' not in args and os.environ.get('FAKE_LIVE_CONFIG_DRIFT') == '1':

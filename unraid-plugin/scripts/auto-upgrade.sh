@@ -113,6 +113,10 @@ auto_upgrade_run() {
   if [[ -z "$error" && -e "$project_dir/.cloudflare-tokens-changed" ]]; then
     error='Select Start Fluxer to apply the saved Cloudflare tokens.'
   fi
+  # A newer managed ingress file can change the Compose layout. Start installs it.
+  if [[ -z "$error" ]] && ! cmp -s -- "$upgrade_bundle/compose.ingress.yml" "$project_dir/compose.ingress.yml"; then
+    error='Select Start Fluxer to update the managed ingress file.'
+  fi
   if [[ -z "$error" && -n $(find "$project_dir" -type l -print -quit 2>/dev/null) ]]; then
     error='The project contains a symbolic link.'
   fi
