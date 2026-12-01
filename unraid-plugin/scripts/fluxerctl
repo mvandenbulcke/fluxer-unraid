@@ -1,6 +1,11 @@
 #!/bin/bash
 set -euo pipefail
 umask 077
+# Unraid cron jobs can start with a minimal PATH. ip is in /sbin.
+for path_dir in /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin; do
+  [[ ":${PATH:-}:" == *":$path_dir:"* ]] || PATH="${PATH:+$PATH:}$path_dir"
+done
+export PATH
 
 plugin_dir=${FLUXER_PLUGIN_DIR:-/usr/local/emhttp/plugins/fluxer}
 project_dir=${FLUXER_PROJECT_DIR:-/mnt/user/appdata/fluxer}
@@ -9,6 +14,12 @@ action=${1:-status}
 shift || true
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
+notify_failure() {
+  local notify=${FLUXER_NOTIFY_SCRIPT:-/usr/local/emhttp/webGui/scripts/notify}
+  [[ -f "$notify" && -x "$notify" ]] || return 0
+  "$notify" -e 'Fluxer' -s "$1" -d "$2" -i 'alert' </dev/null >/dev/null 2>&1 || true
+  return 0
+}
 source "$(dirname -- "${BASH_SOURCE[0]}")/upgrade.sh"
 source "$(dirname -- "${BASH_SOURCE[0]}")/restore.sh"
 source "$(dirname -- "${BASH_SOURCE[0]}")/retention.sh"
@@ -55,7 +66,7 @@ project_real_path() {
   local parent
   if [[ -d "$project_dir" ]]; then
     (cd -- "$project_dir" && pwd -P)
-    return
+    return $?
   fi
   parent=$(cd -- "$(dirname -- "$project_dir")" && pwd -P) || return 1
   printf '%s/%s' "$parent" "${project_dir##*/}"
@@ -114,15 +125,19 @@ case "$action" in
     ;;
   autostart)
     [[ $# == 0 ]] || fail 'Autostart takes no arguments.'
-    check_upgrade_pending
-    [[ -f "$project_dir/.unraid-autostart" && -f "$project_dir/.env" ]] || exit 0
-    for (( attempt=0; attempt<40; attempt++ )); do
+    if upgrade_pending; then
+      # Docker restarts containers that ran at a power loss. Stop them under the lock.
+      action=autostart_recovery
+    else
+      [[ -f "$project_dir/.unraid-autostart" && -f "$project_dir/.env" ]] || exit 0
+      for (( attempt=0; attempt<40; attempt++ )); do
+        [[ -f "$project_dir/.unraid-autostart" ]] || exit 0
+        if compose_available && nas_address_ready; then break; fi
+        sleep 3
+      done
       [[ -f "$project_dir/.unraid-autostart" ]] || exit 0
-      if compose_available && nas_address_ready; then break; fi
-      sleep 3
-    done
-    [[ -f "$project_dir/.unraid-autostart" ]] || exit 0
-    action=start
+      action=start
+    fi
     ;;
   check)
     [[ $# == 0 ]] || fail 'Check takes no arguments.'
@@ -207,8 +222,18 @@ case "$action" in
     check_project_ownership
     cd "$project_dir"
     rm -f -- .unraid-autostart
-    docker compose stop
+    docker compose stop --timeout "$upgrade_stop_timeout"
     printf '%s\n' 'Fluxer stopped. Its data and settings remain in appdata.'
+    ;;
+  autostart_recovery)
+    upgrade_pending || exit 0
+    running=$(docker ps --quiet --filter label=com.docker.compose.project=fluxer 2>/dev/null) || running=''
+    stop_restore_containers ||
+      fail 'Recovery is pending, but Fluxer containers still run. Stop them before you recover the project.'
+    if [[ -n "$running" ]]; then
+      printf '%s\n' 'Recovery is pending. Stopped the Fluxer containers that Docker restarted.'
+    fi
+    check_upgrade_pending
     ;;
   upgrade)
     [[ $# == 1 || $# == 2 ]] || fail 'Upgrade needs the expected bundled release.'

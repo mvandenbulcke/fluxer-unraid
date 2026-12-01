@@ -57,7 +57,7 @@ esac
 """)
         docker.chmod(0o755)
         ip = fakebin / "ip"
-        ip.write_text("#!/bin/bash\nprintf '2: br0 inet %s/24 brd 192.168.30.255 scope global br0\\n' \"${FAKE_NAS_IP:-192.168.30.10}\"\n")
+        ip.write_text("#!/bin/bash\nprintf '2: br0 inet %s/24 brd 192.168.1.255 scope global br0\\n' \"${FAKE_NAS_IP:-192.168.1.10}\"\n")
         ip.chmod(0o755)
         if shutil.which("sha256sum") is None:
             sha256sum = fakebin / "sha256sum"
@@ -96,7 +96,7 @@ if args: sys.exit(subprocess.run(args).returncode)
         )
 
     def prepare(self):
-        result = self.call("prepare", "chat.example.com", "admin@example.com", "192.168.30.10")
+        result = self.call("prepare", "chat.example.com", "admin@example.com", "192.168.1.10")
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def tokens(self):
@@ -110,25 +110,25 @@ if args: sys.exit(subprocess.run(args).returncode)
     def test_prepare_preserves_existing_keys(self):
         self.prepare()
         original = (self.project / ".env").read_bytes()
-        self.assertNotEqual(self.call("prepare", "other.example.com", "admin@example.com", "192.168.30.10").returncode, 0)
+        self.assertNotEqual(self.call("prepare", "other.example.com", "admin@example.com", "192.168.1.10").returncode, 0)
         self.assertEqual((self.project / ".env").read_bytes(), original)
         self.assertEqual((self.project / ".env").stat().st_mode & 0o777, 0o600)
 
     def test_start_rejects_an_address_outside_this_nas(self):
         self.prepare()
         self.tokens()
-        self.env["FAKE_NAS_IP"] = "192.168.30.11"
+        self.env["FAKE_NAS_IP"] = "192.168.1.11"
         self.assertNotEqual(self.call("start").returncode, 0)
         self.assertNotIn("compose up", self.docker_log())
 
     def test_prepare_rejects_nonprivate_or_invalid_addresses(self):
-        for address in ("203.0.113.10", "127.0.0.1", "169.254.1.2", "0.0.0.0", "255.255.255.255", "192.168.030.10", "192.168.30.256"):
+        for address in ("203.0.113.10", "127.0.0.1", "169.254.1.2", "0.0.0.0", "255.255.255.255", "192.168.001.10", "192.168.1.256"):
             with self.subTest(address=address):
                 self.assertNotEqual(self.call("prepare", "chat.example.com", "admin@example.com", address).returncode, 0)
                 self.assertFalse((self.project / ".env").exists())
 
     def test_prepare_supports_private_network_addresses(self):
-        for index, address in enumerate(("10.20.30.40", "172.16.20.30", "192.168.30.10", "100.64.2.3")):
+        for index, address in enumerate(("10.20.30.40", "172.16.20.30", "192.168.1.10", "100.64.2.3")):
             with self.subTest(address=address):
                 self.env["FLUXER_PROJECT_DIR"] = str(self.base / f"network-{index}")
                 result = self.call("prepare", "chat.example.com", "admin@example.com", address)
@@ -164,8 +164,26 @@ if args: sys.exit(subprocess.run(args).returncode)
         self.assertFalse((self.project / ".unraid-autostart").exists())
         self.assertEqual((self.project / ".env").read_bytes(), original)
         self.assertTrue((self.project / "data/postgres-data").is_dir())
-        self.assertIn("compose stop", self.docker_log())
+        self.assertIn("compose stop --timeout 60", self.docker_log())
         self.assertNotIn("compose down", self.docker_log())
+
+    def test_minimal_cron_path_still_finds_system_tools_after_test_tools(self):
+        self.prepare()
+        self.tokens()
+        fakebin = self.base / "bin"
+        path_log = self.base / "path.log"
+        ip = fakebin / "ip"
+        ip.rename(fakebin / "ip-base")
+        ip.write_text(f"#!/bin/bash\nprintf '%s\\n' \"$PATH\" > {str(path_log)!r}\nexec {str(fakebin / 'ip-base')!r} \"$@\"\n")
+        ip.chmod(0o755)
+        self.env["PATH"] = f"{fakebin}:/usr/bin:/bin"
+        result = self.call("check")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        directories = path_log.read_text().strip().split(":")
+        self.assertEqual(directories[0], str(fakebin))
+        for directory in ("/usr/local/sbin", "/usr/sbin", "/sbin"):
+            self.assertIn(directory, directories)
+            self.assertLess(directories.index(str(fakebin)), directories.index(directory))
 
     def test_status_does_not_return_application_secrets(self):
         self.prepare()

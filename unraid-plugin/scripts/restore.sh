@@ -92,7 +92,7 @@ restore_info() {
       message='The restore was interrupted. Review the preserved project and retry with a complete backup.'
     elif [[ "$state" == running ]]; then
       state=failed
-      message='The restore was interrupted before it changed the project. You can retry.'
+      message='The restore was interrupted before it changed the project. Select Start Fluxer to resume the original project, or retry the restore.'
     elif [[ "$phase" == recovery ]] && ! upgrade_pending; then
       phase=''
     elif [[ "$state" != failed && "$state" != completed ]]; then
@@ -158,7 +158,7 @@ stop_restore_containers() {
     [[ "$container" =~ ^[0-9a-f]{12,64}$ && ( "$working_dir" == "$project_dir" || "$working_dir" == "$resolved" ) ]] || return 1
     ids+=("$container")
   done <<< "$running"
-  docker stop --time 60 "${ids[@]}" >/dev/null 2>&1 || return 1
+  docker stop --time "$upgrade_stop_timeout" "${ids[@]}" >/dev/null 2>&1 || return 1
   running=$(docker ps --filter label=com.docker.compose.project=fluxer --format "$format" 2>/dev/null) || return 1
   [[ -z "$running" ]]
 }
@@ -173,8 +173,8 @@ cleanup_restore() {
       if [[ ! -d "$restore_preserved" ]]; then restore_preserved=''; fi
       write_restore_status failed recovery "$upgrade_failure Check the preserved project and retry with a complete backup."
     else
-      if [[ "$restore_created_pending" == true ]]; then
-        rm -f -- "$upgrade_pending_file"
+      if [[ "$restore_created_pending" == true ]]; then rm -f -- "$upgrade_pending_file"; fi
+      if [[ "$restore_stop_started" == true ]] && ! upgrade_pending; then
         upgrade_failure="$upgrade_failure Select Start Fluxer to resume the original project."
       fi
       write_restore_status failed "$restore_phase" "$upgrade_failure"
@@ -230,6 +230,7 @@ run_restore() {
   restore_displaced=''
   restore_preserved=''
   restore_created_pending=false
+  restore_stop_started=false
   restore_swap_started=false
   restore_launch_started=false
   restore_phase=checking
@@ -239,6 +240,8 @@ run_restore() {
   trap 'exit 143' HUP TERM
   write_restore_status running checking 'Checking the selected backup.'
   backup=$(restore_backup_project "$restore_id") || upgrade_fail 'The selected backup is missing or does not have safe permissions.'
+  remove_interrupted_copies
+  check_copy_space "$backup" 'The restore copy'
   restore_stage=$(mktemp -d "$upgrade_dir/.restore-stage-XXXXXX") || upgrade_fail 'Cannot create the restore staging folder.'
   stage="$restore_stage/project"
   write_restore_status running staging 'Copying the backup. The current Fluxer project can still run.'
@@ -269,15 +272,16 @@ run_restore() {
     restore_displaced=$(mktemp -d "$upgrade_dir/displaced-XXXXXX") || upgrade_fail 'Cannot reserve a folder for the current project.'
   fi
   write_restore_status running stopping 'Stopping all Fluxer containers before restoring data.'
-  if ! upgrade_pending; then
-    (set -o noclobber; : > "$upgrade_pending_file") || upgrade_fail 'Cannot reserve the restore recovery marker.'
-    restore_created_pending=true
-  fi
-  sync_upgrade_storage "$upgrade_dir"
+  restore_stop_started=true
   stop_restore_containers || upgrade_fail 'Cannot stop all Fluxer containers. Check their status before retrying.'
   auto_upgrade_disable_for_restore
 
   if [[ -n "$restore_displaced" ]]; then restore_preserved="$restore_displaced/project"; fi
+  # Until this marker exists, an interruption leaves the original project ready to start.
+  if ! upgrade_pending; then
+    (set -o noclobber; : > "$upgrade_pending_file") || upgrade_fail 'Cannot reserve the restore recovery marker.'
+    restore_created_pending=true
+  fi
   write_restore_status running swapping 'Restoring the selected release and its data.'
   sync_upgrade_storage "$upgrade_dir"
   restore_swap_started=true
@@ -305,7 +309,7 @@ run_restore() {
   jq -es '.[0] == .[1]' "$restore_stage/candidate.json" "$restore_stage/live.json" >/dev/null 2>&1 ||
     upgrade_fail 'The live Compose configuration differs from the checked backup configuration.'
   restore_launch_started=true
-  docker compose up -d --pull never --wait --wait-timeout 300 --force-recreate >/dev/null 2>&1 ||
+  docker compose up -d --pull never --wait --wait-timeout "$upgrade_wait_timeout" --force-recreate >/dev/null 2>&1 ||
     upgrade_fail 'The restored release did not start and pass its container health checks.'
   : > .unraid-autostart
   chmod 600 .unraid-autostart
@@ -313,5 +317,6 @@ run_restore() {
   write_restore_status completed complete 'The restored Fluxer release started and passed its container health checks.'
   sync_upgrade_storage "$project_dir" "$upgrade_dir"
   rm -f -- "$upgrade_pending_file"
+  sync >/dev/null 2>&1 || true
   printf '%s\n' 'The Fluxer restore completed.'
 }
