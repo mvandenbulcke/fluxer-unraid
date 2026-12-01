@@ -195,6 +195,8 @@ import sys
 args = sys.argv[1:]
 if args and args[0] == '-n':
     args.pop(0)
+if args and args[0] == '-w':
+    del args[:2]
 target = args.pop(0)
 descriptor = int(target) if target.isdigit() else os.open(target, os.O_CREAT | os.O_RDWR, 0o600)
 try:
@@ -213,6 +215,7 @@ if args:
             "FLUXER_PLUGIN_DIR": str(self.plugin),
             "FLUXER_PROJECT_DIR": str(self.project),
             "FLUXER_LOCK_FILE": str(self.base / "fluxer.lock"),
+            "FLUXER_STATE_DIR": str(self.base / "state"),
             "FAKE_COMPOSE_FILES": ':'.join(COMPOSE_FILES),
             "FAKE_COMPOSE_CONFIG": str(self.config_file),
             "FAKE_DOCKER_LOG": str(self.docker_log),

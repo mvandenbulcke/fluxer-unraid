@@ -10,11 +10,23 @@ export PATH
 plugin_dir=${FLUXER_PLUGIN_DIR:-/usr/local/emhttp/plugins/fluxer}
 project_dir=${FLUXER_PROJECT_DIR:-/mnt/user/appdata/fluxer}
 lock_file=${FLUXER_LOCK_FILE:-/var/lock/fluxer-unraid.lock}
+# Start and Stop save their last result in RAM for Settings. A reboot clears it.
+state_dir=${FLUXER_STATE_DIR:-/var/local/fluxer-unraid}
+action_status_file="$state_dir/action.json"
+# A first start downloads about 20 images. Stop waiting after 45 minutes.
+start_timeout=${FLUXER_START_TIMEOUT:-2700}
+[[ "$start_timeout" =~ ^[1-9][0-9]{0,5}$ ]] || start_timeout=2700
 action=${1:-status}
 shift || true
+action_name=''
+action_request_id=''
+action_started_at=''
+action_step=''
+action_message=''
+action_failure=''
 
-# The upgrade and restore cleanup saves this reason in the status that Settings shows.
-fail() { upgrade_failure=$*; printf '%s\n' "$*" >&2; exit 1; }
+# Cleanup traps save this reason in the status that Settings shows.
+fail() { upgrade_failure=$*; action_failure=$*; printf '%s\n' "$*" >&2; exit 1; }
 notify_failure() {
   local notify=${FLUXER_NOTIFY_SCRIPT:-/usr/local/emhttp/webGui/scripts/notify}
   [[ -f "$notify" && -x "$notify" ]] || return 0
@@ -25,19 +37,22 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/upgrade.sh"
 source "$(dirname -- "${BASH_SOURCE[0]}")/restore.sh"
 source "$(dirname -- "${BASH_SOURCE[0]}")/retention.sh"
 source "$(dirname -- "${BASH_SOURCE[0]}")/auto-upgrade.sh"
+# Like Docker Compose, the last assignment wins. One pair of matching outer quotes is removed.
 env_value() {
-  local line value env_file=${2:-$project_dir/.env}
+  local line value found=false env_file=${2:-$project_dir/.env}
   [[ -f "$env_file" ]] || return 1
   while IFS= read -r line || [[ -n "$line" ]]; do
-    if [[ "$line" == "$1="* ]]; then
-      value=${line#*=}
-      value=${value#\'}
-      value=${value%\'}
-      printf '%s' "$value"
-      return 0
+    [[ "$line" == "$1="* ]] || continue
+    value=${line#*=}
+    value=${value#"${value%%[![:space:]]*}"}
+    value=${value%"${value##*[![:space:]]}"}
+    if [[ ${#value} -ge 2 && ( "$value" == \'*\' || "$value" == \"*\" ) ]]; then
+      value=${value:1:${#value}-2}
     fi
+    found=true
   done < "$env_file"
-  return 1
+  [[ "$found" == true ]] || return 1
+  printf '%s' "$value"
 }
 compose_available() { command -v docker >/dev/null && docker compose version >/dev/null 2>&1; }
 nas_address_ready() {
@@ -134,25 +149,119 @@ update_managed_ingress() {
   fi
   printf '%s\n' 'Updated the managed ingress file. Application keys and data remain unchanged.'
 }
+lock_held() { [[ -e "$lock_file" ]] && ! flock -n "$lock_file" true; }
+action_log() {
+  local label=Start
+  case "$action_name" in
+    stop) label=Stop ;;
+    autostart) label='Automatic start' ;;
+  esac
+  printf '%s %s: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$label" "$1"
+}
+# Saves the Start or Stop result for Settings. It holds only the controller's own messages.
+write_action_status() {
+  local temporary finished=''
+  [[ -n "$action_name" ]] && command -v jq >/dev/null || return 0
+  if [[ ! -e "$state_dir" && ! -L "$state_dir" ]]; then mkdir -m 700 -- "$state_dir" 2>/dev/null || return 0; fi
+  retention_private_directory "$state_dir" || return 0
+  [[ ! -L "$action_status_file" && ( ! -e "$action_status_file" || -f "$action_status_file" ) ]] || return 0
+  if [[ "$1" != running ]]; then finished=$(date -u '+%Y-%m-%dT%H:%M:%SZ'); fi
+  temporary=$(mktemp "$state_dir/.action-XXXXXX" 2>/dev/null) || return 0
+  if ! jq -n --arg action "$action_name" --arg state "$1" --arg message "$2" --argjson exit_code "${3:-null}" \
+    --arg request_id "$action_request_id" --arg started_at "$action_started_at" --arg finished_at "$finished" '
+    {action: $action, state: $state, message: $message, exit_code: $exit_code,
+     request_id: ($request_id | select(length > 0) // null), started_at: ($started_at | select(length > 0) // null),
+     finished_at: ($finished_at | select(length > 0) // null)}' > "$temporary" ||
+    ! mv -f -- "$temporary" "$action_status_file"; then
+    rm -f -- "$temporary"
+  fi
+  return 0
+}
+finish_action() {
+  local code=$1 state=completed message=$action_message
+  trap - EXIT
+  set +e
+  if (( code != 0 )); then
+    state=failed
+    message=${action_failure:-"$action_step (exit code $code)."}
+  fi
+  write_action_status "$state" "$message" "$code"
+  if [[ "$state" == failed ]]; then action_log "Failed. $message"; else action_log "$message"; fi
+  exit "$code"
+}
+begin_action() {
+  action_started_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+  trap 'finish_action "$?"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' HUP TERM
+  case "$action_name" in
+    stop) action_step='Fluxer did not stop'; write_action_status running 'Fluxer is stopping.' ;;
+    autostart) action_step='Fluxer did not start'; write_action_status running 'Fluxer is starting after Docker started.' ;;
+    *) action_step='Fluxer did not start'; write_action_status running 'Fluxer is starting. The first download can take several minutes.' ;;
+  esac
+  action_log 'Started.'
+}
+action_status_record() {
+  if command -v jq >/dev/null && retention_private_directory "$state_dir" && retention_private_file "$action_status_file"; then
+    jq -ce 'select(type == "object")' "$action_status_file" 2>/dev/null && return 0
+  fi
+  printf '{}'
+}
+# Settings polls while locked is true. It does not read the status text.
+action_info() {
+  local record locked=false
+  if ! command -v jq >/dev/null; then
+    if lock_held; then locked=true; fi
+    printf '{"locked":%s,"action":null,"state":"idle","message":""}\n' "$locked"
+    return 0
+  fi
+  record=$(action_status_record)
+  if lock_held; then locked=true; fi
+  if [[ "$locked" == false && $(jq -r '.state // ""' <<< "$record") == running ]]; then
+    # The action can finish between the first read and the lock check.
+    record=$(action_status_record)
+  fi
+  jq -n --argjson record "$record" --argjson locked "$locked" '
+    {action: null, state: "idle", message: ""} + $record + {locked: $locked} |
+    if .state == "running" and ($locked | not) then
+      .state = "failed" | .message = "The controller stopped before this action finished."
+    else . end'
+}
+run_start_script() {
+  local code=0 minutes unit=minutes
+  timeout --kill-after=60 "$start_timeout" bash start.sh || code=$?
+  if (( code == 124 || code == 137 )); then
+    minutes=$(( (start_timeout + 59) / 60 ))
+    if (( minutes == 1 )); then unit=minute; fi
+    fail "Fluxer did not start within $minutes $unit. Check the network connection, then select Start Fluxer again."
+  fi
+  (( code == 0 )) || exit "$code"
+  return 0
+}
 
 case "$action" in
   status)
     [[ $# == 0 ]] || fail 'Status takes no arguments.'
-    if [[ -e "$lock_file" ]] && ! flock -n "$lock_file" true; then
+    # This line is for the terminal. Settings reads the lock state from action_info.
+    if lock_held; then
       printf '%s\n' 'Operation in progress.'
     fi
-    if [[ ! -f "$project_dir/.env" ]]; then
+    if ! retention_array_available; then
+      printf '%s\n' 'Start the Unraid array to manage Fluxer. Its settings and data stay on the array.'
+    elif [[ ! -f "$project_dir/.env" ]]; then
       printf '%s\n' 'Fluxer needs its first setup.'
     elif ! compose_available; then
       printf '%s\n' 'Install Compose Manager Plus from Apps to manage the Fluxer containers.'
     else
       cd "$project_dir"
-      docker compose ps --all --format '{{.Service}}: {{.State}} ({{.Health}})'
+      # Status shows the exit code of a stopped container and the health of a running one.
+      docker compose ps --all --format '{{.Service}}: {{.Status}}'
     fi
     exit 0
     ;;
   autostart)
     [[ $# == 0 ]] || fail 'Autostart takes no arguments.'
+    action_name=autostart
     if upgrade_pending; then
       # Docker restarts containers that ran at a power loss. Stop them under the lock.
       action=autostart_recovery
@@ -169,6 +278,7 @@ case "$action" in
     ;;
   check)
     [[ $# == 0 ]] || fail 'Check takes no arguments.'
+    ! lock_held || fail 'Another Fluxer operation is in progress. Wait for it to finish.'
     check_upgrade_pending
     [[ -f "$project_dir/.env" ]] || fail 'Configure Fluxer before you start it.'
     check_runtime
@@ -201,19 +311,36 @@ case "$action" in
     auto_upgrade_info
     exit 0
     ;;
-  prepare|start|stop|upgrade|restore|retention_set|retention_cleanup|auto_upgrade_set|auto_upgrade_run) ;;
-  *) fail 'Use prepare, check, start, stop, status, autostart, upgrade_info, upgrade, restore_info, restore, retention_info, retention_set, retention_cleanup, auto_upgrade_info, auto_upgrade_set, or auto_upgrade_run.' ;;
+  action_info)
+    [[ $# == 0 ]] || fail 'Action details take no arguments.'
+    action_info
+    exit 0
+    ;;
+  start|stop)
+    # Settings passes a request ID to match the saved result to its request.
+    [[ $# == 0 || ( $# == 1 && "$1" =~ ^[0-9a-f]{32}$ ) ]] || fail "${action^} takes only an optional request ID."
+    action_name=$action
+    action_request_id=${1:-}
+    ;;
+  prepare|upgrade|restore|retention_set|retention_cleanup|auto_upgrade_set|auto_upgrade_run) ;;
+  *) fail 'Use prepare, check, start, stop, status, autostart, action_info, upgrade_info, upgrade, restore_info, restore, retention_info, retention_set, retention_cleanup, auto_upgrade_info, auto_upgrade_set, or auto_upgrade_run.' ;;
 esac
 
 mkdir -p -- "$(dirname -- "$lock_file")"
 exec 9>"$lock_file"
-if ! flock -n 9; then
+# Status reads hold the lock for a moment to check it. Wait briefly so that they do not block an action.
+if ! flock -w 2 9; then
   case "$action" in
     retention_cleanup) retention_log 'Skipped. Another Fluxer operation is in progress.'; exit 0 ;;
     auto_upgrade_run) exit 0 ;;
   esac
-  fail 'Another Fluxer operation is in progress.'
+  if [[ -n "$action_request_id" ]]; then
+    action_started_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+    write_action_status failed 'Another Fluxer operation is in progress. Wait for it to finish.' 1
+  fi
+  fail 'Another Fluxer operation is in progress. Wait for it to finish.'
 fi
+if [[ -n "$action_name" ]]; then begin_action; fi
 
 case "$action" in
   prepare)
@@ -239,7 +366,6 @@ case "$action" in
     printf '%s\n' 'Settings saved. The containers remain stopped until you click Start.'
     ;;
   start)
-    [[ $# == 0 ]] || fail 'Start takes no arguments.'
     check_upgrade_pending
     [[ -f "$project_dir/.env" ]] || fail 'Configure Fluxer before you start it.'
     check_runtime
@@ -247,26 +373,36 @@ case "$action" in
     check_project_privacy
     update_managed_ingress
     cd "$project_dir"
-    bash start.sh
+    # New proxy containers read the saved tokens. Only existing ones need a forced restart.
+    proxy_containers=$(docker compose ps -a -q traefik cloudflared 2>/dev/null) || proxy_containers=''
+    action_step='Docker Compose could not start Fluxer'
+    run_start_script
     if [[ -f .cloudflare-tokens-changed ]]; then
-      docker compose up -d --force-recreate traefik cloudflared
+      if [[ -n "$proxy_containers" ]]; then
+        action_step='Docker Compose could not apply the new Cloudflare tokens'
+        docker compose up -d --force-recreate traefik cloudflared
+      fi
       rm -f -- .cloudflare-tokens-changed
     fi
+    action_step='Fluxer did not start'
     : > .unraid-autostart
     chmod 600 .unraid-autostart
-    printf '%s\n' 'Fluxer start completed. The services can need several minutes to become healthy.'
+    action_message='Fluxer start completed. The services can need several minutes to become healthy.'
+    printf '%s\n' "$action_message"
     ;;
   stop)
-    [[ $# == 0 ]] || fail 'Stop takes no arguments.'
     [[ -f "$project_dir/.env" ]] || fail 'Fluxer has no saved settings.'
     compose_available || fail 'Install Compose Manager Plus to manage this stack.'
     check_project_ownership
     cd "$project_dir"
     rm -f -- .unraid-autostart
+    action_step='Docker Compose could not stop Fluxer'
     docker compose stop --timeout "$upgrade_stop_timeout"
-    printf '%s\n' 'Fluxer stopped. Its data and settings remain in appdata.'
+    action_message='Fluxer stopped. Its data and settings remain in appdata.'
+    printf '%s\n' "$action_message"
     ;;
   autostart_recovery)
+    action_message='Recovery is no longer pending. Select Start Fluxer to start it.'
     upgrade_pending || exit 0
     running=$(docker ps --quiet --filter label=com.docker.compose.project=fluxer 2>/dev/null) || running=''
     stop_restore_containers ||

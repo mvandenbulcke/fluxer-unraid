@@ -1,11 +1,15 @@
 import base64
+import fcntl
 import gzip
 import hashlib
+import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 
 
@@ -28,6 +32,9 @@ LEGACY_INGRESS = gzip.decompress(base64.b64decode(
     b"hi7sv7OnT5RP4fohgDLQIJnFln2hXdc88QPF4yDCCPPPsrhA6v7/h1Lzlnk7FuclTXPieMenDeywbaRvm7rVDzHO"
     b"DWdLLypSF72+iejVND0EjtlY8GV9jTCw2Vx66nnvx8ZFo86vsXZhu0gCOTcJ3oDIWRtHePoXRAlxVW4LAAA="
 ))
+REQUEST_ID = "0123456789abcdef0123456789abcdef"
+ISO_TIME = re.compile(r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
+LOG_LINE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} (Start|Stop|Automatic start): ", re.MULTILINE)
 
 
 class UnraidControllerTests(unittest.TestCase):
@@ -53,7 +60,11 @@ case "$*" in
   'compose version') echo 'Docker Compose version v2.40.0' ;;
   'version --format '*) echo '29.0.0' ;;
   'ps -a '*) printf '%s' "${FAKE_PROJECT_OWNER:-}" ;;
+  'compose ps -a -q traefik cloudflared') printf '%s' "${FAKE_PROXY_IDS-0123456789ab}" ;;
   'compose ps '*) echo 'api: running (healthy)' ;;
+  'compose up -d')
+    sleep "${FAKE_UP_SLEEP:-0}"
+    if [[ -n "${FAKE_UP_ERROR:-}" ]]; then printf '%s\n' "$FAKE_UP_ERROR" >&2; exit 1; fi ;;
   'compose up -d --force-recreate traefik cloudflared') exit "${FAKE_RECREATE_EXIT:-0}" ;;
 esac
 """)
@@ -75,6 +86,7 @@ print(hashlib.sha256(path.read_bytes()).hexdigest() + "  " + str(path))
 import fcntl, os, subprocess, sys
 args = sys.argv[1:]
 if args and args[0] == '-n': args.pop(0)
+if args and args[0] == '-w': del args[:2]
 target = args.pop(0)
 fd = int(target) if target.isdigit() else os.open(target, os.O_CREAT | os.O_RDWR, 0o600)
 try: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -88,6 +100,7 @@ if args: sys.exit(subprocess.run(args).returncode)
             FLUXER_PLUGIN_DIR=str(self.plugin),
             FLUXER_PROJECT_DIR=str(self.project),
             FLUXER_LOCK_FILE=str(self.base / "fluxer.lock"),
+            FLUXER_STATE_DIR=str(self.base / "state"),
             FAKE_DOCKER_LOG=str(self.base / "docker.log"),
         )
 
@@ -108,6 +121,20 @@ if args: sys.exit(subprocess.run(args).returncode)
     def docker_log(self):
         path = self.base / "docker.log"
         return path.read_text() if path.exists() else ""
+
+    def action_result(self):
+        return json.loads((self.base / "state/action.json").read_text())
+
+    def action_info(self):
+        result = self.call("action_info")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def hold_lock(self):
+        lock = open(self.env["FLUXER_LOCK_FILE"], "a")
+        self.addCleanup(lock.close)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return lock
 
     def test_prepare_preserves_existing_keys(self):
         self.prepare()
@@ -198,6 +225,211 @@ if args: sys.exit(subprocess.run(args).returncode)
             if "SECRET" in key or "TOKEN" in key or "PASSWORD" in key:
                 self.assertNotIn(value, status.stdout)
 
+    def test_successful_start_and_stop_record_completed_results(self):
+        self.prepare()
+        self.tokens()
+        result = self.call("start", REQUEST_ID)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        record = self.action_result()
+        self.assertEqual(
+            {key: record[key] for key in ("action", "state", "request_id", "exit_code", "message")},
+            {"action": "start", "state": "completed", "request_id": REQUEST_ID, "exit_code": 0,
+             "message": "Fluxer start completed. The services can need several minutes to become healthy."},
+        )
+        self.assertRegex(record["started_at"], ISO_TIME)
+        self.assertRegex(record["finished_at"], ISO_TIME)
+        self.assertEqual(LOG_LINE.findall(result.stdout), ["Start", "Start"])
+        self.assertEqual((self.base / "state").stat().st_mode & 0o777, 0o700)
+        self.assertEqual((self.base / "state/action.json").stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.action_info(), {**record, "locked": False})
+
+        self.assertEqual(self.call("stop").returncode, 0)
+        record = self.action_result()
+        self.assertEqual((record["action"], record["state"], record["request_id"]), ("stop", "completed", None))
+        self.assertEqual(record["message"], "Fluxer stopped. Its data and settings remain in appdata.")
+
+    def test_failed_start_records_failed_result_with_request_id(self):
+        self.prepare()
+        self.tokens()
+        self.env["FAKE_UP_ERROR"] = "Error response from daemon: toomanyrequests: rate limit"
+        result = self.call("start", REQUEST_ID)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("toomanyrequests", result.stderr)
+        record = self.action_result()
+        self.assertEqual(
+            {key: record[key] for key in ("action", "state", "request_id", "exit_code", "message")},
+            {"action": "start", "state": "failed", "request_id": REQUEST_ID, "exit_code": 1,
+             "message": "Docker Compose could not start Fluxer (exit code 1)."},
+        )
+        self.assertNotIn("toomanyrequests", json.dumps(record), "Settings shows only the controller's messages")
+        self.assertIn("Start: Failed. Docker Compose could not start Fluxer (exit code 1).", result.stdout)
+        self.assertFalse((self.project / ".unraid-autostart").exists())
+
+    def test_start_check_failure_records_the_controller_message(self):
+        self.prepare()
+        self.tokens()
+        self.env["FAKE_NAS_IP"] = "192.168.1.11"
+        self.assertEqual(self.call("start", REQUEST_ID).returncode, 1)
+        record = self.action_result()
+        self.assertEqual((record["state"], record["message"]), ("failed", "The saved LAN address must belong to this NAS."))
+
+    def test_start_lock_conflict_records_failed_result(self):
+        self.prepare()
+        self.tokens()
+        self.hold_lock()
+        result = self.call("start", REQUEST_ID)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Another Fluxer operation is in progress.", result.stderr)
+        record = self.action_result()
+        self.assertEqual((record["action"], record["state"], record["request_id"]), ("start", "failed", REQUEST_ID))
+        self.assertEqual(record["message"], "Another Fluxer operation is in progress. Wait for it to finish.")
+        self.assertTrue(self.action_info()["locked"])
+        self.assertNotIn("compose up", self.docker_log())
+
+    def test_a_short_lock_check_does_not_block_start(self):
+        # Status reads check the lock for a moment. A start that begins then must still run.
+        self.prepare()
+        self.tokens()
+        lock = self.hold_lock()
+        release = threading.Timer(0.5, fcntl.flock, (lock, fcntl.LOCK_UN))
+        release.start()
+        self.addCleanup(release.cancel)
+        result = self.call("start", REQUEST_ID)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.action_result()["state"], "completed")
+
+    def test_start_and_stop_reject_an_invalid_request_id(self):
+        self.prepare()
+        self.tokens()
+        for action in ("start", "stop"):
+            for request_id in ("not-a-request", REQUEST_ID.upper()):
+                with self.subTest(action=action, request_id=request_id):
+                    result = self.call(action, request_id)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("takes only an optional request ID", result.stderr)
+        self.assertFalse((self.base / "state/action.json").exists())
+        self.assertNotIn("compose up", self.docker_log())
+
+    def test_start_timeout_releases_lock_and_reports_failure(self):
+        self.prepare()
+        self.tokens()
+        self.env["FLUXER_START_TIMEOUT"] = "1"
+        self.env["FAKE_UP_SLEEP"] = "30"
+        result = self.call("start", REQUEST_ID)
+        self.assertEqual(result.returncode, 1)
+        message = "Fluxer did not start within 1 minute. Check the network connection, then select Start Fluxer again."
+        self.assertIn(message, result.stderr)
+        record = self.action_result()
+        self.assertEqual((record["state"], record["message"]), ("failed", message))
+        self.assertFalse((self.project / ".unraid-autostart").exists())
+        self.assertFalse(self.action_info()["locked"])
+        self.assertEqual(subprocess.run(["flock", "-n", self.env["FLUXER_LOCK_FILE"], "true"]).returncode, 0)
+
+    def test_autostart_records_its_result(self):
+        self.prepare()
+        self.tokens()
+        (self.project / ".unraid-autostart").touch()
+        self.env["FAKE_UP_ERROR"] = "pull failed"
+        self.assertEqual(self.call("autostart").returncode, 1)
+        record = self.action_result()
+        self.assertEqual((record["action"], record["state"], record["request_id"]), ("autostart", "failed", None))
+        del self.env["FAKE_UP_ERROR"]
+        result = self.call("autostart")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.action_result()["action"], self.action_result()["state"]), ("autostart", "completed"))
+        self.assertIn("Automatic start: Started.", result.stdout)
+
+    def test_action_info_keeps_a_running_record_while_locked(self):
+        self.assertEqual(self.action_info(), {"action": None, "state": "idle", "message": "", "locked": False})
+        state = self.base / "state"
+        state.mkdir(mode=0o700)
+        record = {"action": "start", "state": "running", "message": "Fluxer is starting.", "exit_code": None,
+                  "request_id": REQUEST_ID, "started_at": "2026-12-01T10:00:00Z", "finished_at": None}
+        (state / "action.json").write_text(json.dumps(record))
+        (state / "action.json").chmod(0o600)
+        self.hold_lock()
+        self.assertEqual(self.action_info(), {**record, "locked": True})
+
+    def test_action_info_ignores_a_stale_running_record(self):
+        state = self.base / "state"
+        state.mkdir(mode=0o700)
+        (state / "action.json").write_text(json.dumps({"action": "stop", "state": "running", "message": "Fluxer is stopping."}))
+        (state / "action.json").chmod(0o600)
+        info = self.action_info()
+        self.assertEqual((info["state"], info["locked"]), ("failed", False))
+        self.assertEqual(info["message"], "The controller stopped before this action finished.")
+        (state / "action.json").chmod(0o644)
+        self.assertEqual(self.action_info()["state"], "idle", "Ignore a record that other users can read")
+
+    def test_status_reports_operation_in_progress_while_locked(self):
+        self.prepare()
+        self.assertEqual(self.call("status").stdout.splitlines()[0], "api: running (healthy)")
+        self.assertFalse(self.action_info()["locked"])
+        self.hold_lock()
+        self.assertEqual(self.call("status").stdout.splitlines()[0], "Operation in progress.")
+        self.assertTrue(self.action_info()["locked"])
+
+    def test_check_reports_running_operation_before_recovery(self):
+        self.prepare()
+        self.tokens()
+        upgrades = self.project.with_name("fluxer-upgrades")
+        upgrades.mkdir(mode=0o700)
+        (upgrades / "pending").write_text('{"operation":"upgrade"}\n')
+        self.assertIn("An upgrade needs recovery.", self.call("check").stderr)
+        self.hold_lock()
+        result = self.call("check")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr.strip(), "Another Fluxer operation is in progress. Wait for it to finish.")
+
+    def test_status_with_array_stopped_does_not_request_setup(self):
+        mountpoint = self.base / "bin/mountpoint"
+        mountpoint.write_text('#!/bin/sh\nfor path; do :; done\n[ -n "$FAKE_MOUNTED" ] && [ "$path" = "$FAKE_MOUNTED" ]\n')
+        mountpoint.chmod(0o755)
+        self.env["FLUXER_ARRAY_MOUNT"] = str(self.base / "array")
+        status = self.call("status")
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertEqual(status.stdout, "Start the Unraid array to manage Fluxer. Its settings and data stay on the array.\n")
+        self.assertNotIn("first setup", status.stdout)
+        self.env["FAKE_MOUNTED"] = str(self.base / "array")
+        self.assertEqual(self.call("status").stdout, "Fluxer needs its first setup.\n")
+
+    def test_status_shows_docker_status_with_exit_codes_and_health(self):
+        self.prepare()
+        self.assertEqual(self.call("status").returncode, 0)
+        self.assertIn("compose ps --all --format {{.Service}}: {{.Status}}\n", self.docker_log())
+
+    def test_check_accepts_double_quoted_nas_ip(self):
+        self.prepare()
+        self.tokens()
+        env = self.project / ".env"
+        env.write_text(env.read_text().replace("FLUXER_NAS_IP='192.168.1.10'", 'FLUXER_NAS_IP="192.168.1.10"'))
+        result = self.call("check")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_check_uses_last_nas_ip_assignment(self):
+        self.prepare()
+        self.tokens()
+        env = self.project / ".env"
+        with env.open("a") as stream:
+            stream.write("FLUXER_NAS_IP='192.168.1.20' \n")
+        self.env["FAKE_NAS_IP"] = "192.168.1.20"
+        result = self.call("check")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.env["FAKE_NAS_IP"] = "192.168.1.10"
+        self.assertIn("The saved LAN address must belong to this NAS.", self.call("check").stderr)
+
+    def test_first_start_skips_proxy_recreate_without_existing_containers(self):
+        self.prepare()
+        self.tokens()
+        marker = self.project / ".cloudflare-tokens-changed"
+        marker.touch()
+        self.env["FAKE_PROXY_IDS"] = ""
+        result = self.call("start")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("compose up -d\n", self.docker_log())
+        self.assertNotIn("--force-recreate", self.docker_log())
+        self.assertFalse(marker.exists())
+
     def test_token_change_recreates_only_proxy_services(self):
         self.prepare()
         self.tokens()
@@ -215,6 +447,7 @@ if args: sys.exit(subprocess.run(args).returncode)
         self.env["FAKE_RECREATE_EXIT"] = "1"
         self.assertNotEqual(self.call("start").returncode, 0)
         self.assertTrue(marker.exists())
+        self.assertEqual(self.action_result()["message"], "Docker Compose could not apply the new Cloudflare tokens (exit code 1).")
 
     def assert_ingress_upgrade_preserves_instance_data(self, legacy, expected_digest):
         self.assertEqual(hashlib.sha256(legacy).hexdigest(), expected_digest)
