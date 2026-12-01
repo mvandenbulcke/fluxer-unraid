@@ -52,6 +52,7 @@ FIXTURE_FILES = {
         b"15 4 * * * /usr/local/emhttp/plugins/fluxer/scripts/fluxerctl retention_cleanup >/dev/null\n"
     ),
     "unraid-plugin/include/control.php": b"<?php\nexit;\n",
+    "unraid-plugin/include/lib.php": b"<?php\n",
     "unraid-plugin/scripts/fluxerctl": b"#!/bin/bash\nexit 0\n",
     "unraid-plugin/event/docker_started": b"#!/bin/bash\nexit 0\n",
     "unraid-plugin/images/fluxer.svg": b'<svg xmlns="http://www.w3.org/2000/svg"/>\n',
@@ -209,7 +210,7 @@ class UnraidPackageTests(unittest.TestCase):
                 with self.subTest(relative=relative):
                     self.assertEqual(archive.getmember(str(PREFIX / relative)).mode, 0o755)
             for relative in (
-                "Fluxer.page", "include/control.php", "images/fluxer.svg",
+                "Fluxer.page", "include/control.php", "include/lib.php", "images/fluxer.svg",
                 "bundle/compose.ingress.yml", "bundle/.env.example",
             ):
                 with self.subTest(relative=relative):
@@ -217,6 +218,21 @@ class UnraidPackageTests(unittest.TestCase):
             for member in archive.getmembers():
                 self.assertEqual((member.uid, member.gid), (0, 0))
                 self.assertEqual(member.mode & 0o6000, 0)
+
+    def test_repository_package_contains_the_controller_and_its_library(self):
+        output = self.base / "repository-output"
+        result = subprocess.run(
+            [sys.executable, str(BUILDER), "--source", str(ROOT), "--output-dir", str(output)],
+            text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        archive_path = next(output.glob("fluxer-unraid-*.tar.gz"))
+        with tarfile.open(archive_path, "r:gz") as archive:
+            for relative in ("include/control.php", "include/lib.php", "Fluxer.page", "scripts/fluxerctl"):
+                with self.subTest(relative=relative):
+                    member = archive.getmember(str(PREFIX / relative))
+                    self.assertEqual(member.mode, 0o755 if relative.startswith("scripts/") else 0o644)
+                    self.assertEqual(archive.extractfile(member).read(), (ROOT / "unraid-plugin" / relative).read_bytes())
 
     def test_archive_bytes_do_not_depend_on_output_folder_or_source_metadata(self):
         first = self.build_successfully()

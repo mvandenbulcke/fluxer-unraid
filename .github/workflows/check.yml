@@ -20,7 +20,10 @@ jobs:
             bash -n "$script"
           done
       - name: Check PHP syntax
-        run: php -l unraid-plugin/include/control.php
+        run: |
+          for file in unraid-plugin/include/*.php tests/*.php; do
+            php -l "$file"
+          done
       - name: Check the package and controller
         run: python3 -m unittest discover -s tests -v
       - name: Build the plugin

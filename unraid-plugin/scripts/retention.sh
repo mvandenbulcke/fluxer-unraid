@@ -3,8 +3,10 @@
 retention_days_file="$upgrade_dir/retention-days"
 retention_marker=.fluxer-retention.json
 
+# Tests set FLUXER_ARRAY_MOUNT to check the array with another project folder.
 retention_array_available() {
-  [[ "$project_dir" != /mnt/user/appdata/fluxer ]] || mountpoint -q /mnt/user
+  [[ "$project_dir" != /mnt/user/appdata/fluxer && -z "${FLUXER_ARRAY_MOUNT:-}" ]] ||
+    mountpoint -q -- "${FLUXER_ARRAY_MOUNT:-/mnt/user}"
 }
 
 retention_private_file() {

@@ -5,25 +5,26 @@ Type="xmenu"
 Markdown="false"
 ---
 <div id="fluxer-manager">
-  <p>Forward TCP port 7881 and UDP port 7882 from your router to the NAS. The web app uses Cloudflare Tunnel.</p>
+  <p>Forward TCP port 7881 and UDP port 7882 from your router to the NAS. The web app uses Cloudflare Tunnel. <a href="https://github.com/mvandenbulcke/fluxer-unraid/blob/main/docs/README.md" target="_blank" rel="noopener noreferrer">Documentation</a></p>
   <p id="fluxer-message" role="status" aria-live="polite"></p>
   <div id="fluxer-prerequisites" hidden>
     <p id="fluxer-compose-required" hidden>Install <strong>Compose Manager Plus</strong> from <a href="/Apps">Apps</a>.</p>
-    <p id="fluxer-array-required" hidden>Start the Unraid array before you save setup.</p>
+    <p id="fluxer-compose-outdated" hidden>Update Docker Compose to version 2.24.4 or newer. Update <strong>Compose Manager Plus</strong> in <a href="/Plugins">Plugins</a>.</p>
+    <p id="fluxer-array-required" hidden>Start the Unraid array to set up or manage Fluxer. Its settings and data stay on the array.</p>
   </div>
 
   <form id="fluxer-configure" autocomplete="off">
-    <table class="unraid"><thead><tr><td>Set up Fluxer</td></tr></thead></table>
+    <table class="unraid" role="presentation"><thead><tr><td role="heading" aria-level="3">Set up Fluxer</td></tr></thead></table>
     <dl><dt><label for="fluxer-domain">Instance domain:</label></dt><dd><input id="fluxer-domain" name="domain" type="text" placeholder="chat.example.com" maxlength="253" required autocomplete="off" autocapitalize="none" spellcheck="false"></dd></dl>
     <dl><dt><label for="fluxer-email">Certificate email:</label></dt><dd><input id="fluxer-email" name="email" type="email" placeholder="admin@example.com" maxlength="254" required autocomplete="off" autocapitalize="none" spellcheck="false"></dd></dl>
-    <dl><dt><label for="fluxer-nas-ip">NAS LAN address:</label></dt><dd><input id="fluxer-nas-ip" name="nas_ip" type="text" placeholder="192.168.1.10" maxlength="15" required inputmode="decimal"><p>Use the NAS address on your local area network (LAN), such as 192.168.1.10.</p></dd></dl>
+    <dl><dt><label for="fluxer-nas-ip">NAS LAN address:</label></dt><dd><input id="fluxer-nas-ip" name="nas_ip" type="text" placeholder="192.168.1.10" maxlength="15" required autocomplete="off" spellcheck="false"><p>Use the NAS address on your local area network (LAN), such as 192.168.1.10.</p></dd></dl>
     <dl><dt><label for="fluxer-dns-token">Cloudflare DNS token:</label></dt><dd><input id="fluxer-dns-token" name="dns_token" type="password" maxlength="8192" required autocomplete="new-password" spellcheck="false"><p>Use the DNS token for your domain with Zone DNS Edit and Zone Read access.</p></dd></dl>
     <dl><dt><label for="fluxer-tunnel-token">Cloudflare Tunnel token:</label></dt><dd><input id="fluxer-tunnel-token" name="tunnel_token" type="password" maxlength="8192" required autocomplete="new-password" spellcheck="false"><p>Use the token from your Cloudflare Tunnel connector.</p></dd></dl>
     <dl><dt></dt><dd><input id="fluxer-save" type="submit" value="Save setup" data-fluxer-action disabled></dd></dl>
   </form>
 
   <div id="fluxer-tunnel-route" hidden>
-    <table class="unraid"><thead><tr><td>Cloudflare Tunnel route</td></tr></thead></table>
+    <table class="unraid" role="presentation"><thead><tr><td role="heading" aria-level="3">Cloudflare Tunnel route</td></tr></thead></table>
     <p>Use these values for the public hostname in <a href="https://one.dash.cloudflare.com/" target="_blank" rel="noopener noreferrer">Cloudflare Tunnel</a>.</p>
     <dl><dt>Public hostname:</dt><dd><code id="fluxer-route-domain"></code></dd></dl>
     <dl><dt>Service:</dt><dd>HTTPS</dd></dl>
@@ -33,32 +34,35 @@ Markdown="false"
   </div>
 
   <form id="fluxer-tokens" autocomplete="off" hidden>
-    <table class="unraid"><thead><tr><td>Cloudflare tokens</td></tr></thead></table>
+    <table class="unraid" role="presentation"><thead><tr><td role="heading" aria-level="3">Cloudflare tokens</td></tr></thead></table>
     <p>Setup exists. The form below changes only the Cloudflare tokens.</p>
     <dl><dt><label for="fluxer-saved-dns">Cloudflare DNS token:</label></dt><dd><input id="fluxer-saved-dns" name="dns_token" type="password" maxlength="8192" autocomplete="new-password" spellcheck="false"><p>Keep the field empty to retain the saved token.</p></dd></dl>
     <dl><dt><label for="fluxer-saved-tunnel">Cloudflare Tunnel token:</label></dt><dd><input id="fluxer-saved-tunnel" name="tunnel_token" type="password" maxlength="8192" autocomplete="new-password" spellcheck="false"><p>Keep the field empty to retain the saved token.</p></dd></dl>
-    <dl><dt></dt><dd><input type="submit" value="Save tokens" data-fluxer-action></dd></dl>
+    <dl><dt></dt><dd><input type="submit" value="Save tokens" data-fluxer-action><p class="fluxer-feedback" role="status"></p></dd></dl>
   </form>
 
-  <table class="unraid"><thead><tr><td>Fluxer status</td></tr></thead></table>
+  <table class="unraid" role="presentation"><thead><tr><td role="heading" aria-level="3">Fluxer status</td></tr></thead></table>
   <dl><dt></dt><dd>
     <input id="fluxer-start" type="button" value="Start Fluxer" data-fluxer-action disabled>
     <input id="fluxer-stop" type="button" value="Stop Fluxer" data-fluxer-action disabled>
     <input id="fluxer-refresh" type="button" value="Refresh status">
     <a id="fluxer-open" href="#" target="_blank" rel="noopener noreferrer" hidden>Open Fluxer</a>
+    <p id="fluxer-action-feedback" class="fluxer-feedback" role="status"></p>
+    <p id="fluxer-action-result" class="fluxer-feedback" role="status"></p>
   </dd></dl>
-  <pre id="fluxer-status" aria-live="polite">Read the status to check Fluxer.</pre>
-  <p id="fluxer-polling" hidden>The status refreshes every 5 seconds while an action runs.</p>
+  <pre id="fluxer-status">Read the status to check Fluxer.</pre>
+  <p id="fluxer-polling" hidden></p>
   <div id="fluxer-upgrade" hidden>
-    <table class="unraid"><thead><tr><td>Application upgrade</td></tr></thead></table>
+    <table class="unraid" role="presentation"><thead><tr><td role="heading" aria-level="3">Application upgrade</td></tr></thead></table>
     <dl><dt>Installed Fluxer release:</dt><dd><code id="fluxer-installed-release"></code></dd></dl>
     <dl><dt>Bundled Fluxer release:</dt><dd><code id="fluxer-bundled-release"></code></dd></dl>
     <p id="fluxer-upgrade-message" role="status"></p>
     <dl id="fluxer-upgrade-backup-row" hidden><dt>Deployment backup:</dt><dd><code id="fluxer-upgrade-backup"></code></dd></dl>
-    <dl><dt></dt><dd><input id="fluxer-upgrade-button" type="button" value="Upgrade Fluxer" data-fluxer-action disabled></dd></dl>
+    <dl><dt></dt><dd><input id="fluxer-upgrade-button" type="button" value="Upgrade Fluxer" data-fluxer-action disabled><p id="fluxer-upgrade-feedback" class="fluxer-feedback" role="status"></p></dd></dl>
+    <p>See the <a href="https://github.com/mvandenbulcke/fluxer-unraid/blob/main/docs/manual-deployment.md#storage-and-updates" target="_blank" rel="noopener noreferrer">manual upgrade guide</a> and the <a href="https://github.com/mvandenbulcke/fluxer-unraid/blob/main/docs/manual-deployment.md#recover-from-an-upgrade" target="_blank" rel="noopener noreferrer">recovery guide</a>.</p>
   </div>
   <form id="fluxer-auto-upgrade" hidden>
-    <table class="unraid"><thead><tr><td>Automatic upgrades</td></tr></thead></table>
+    <table class="unraid" role="presentation"><thead><tr><td role="heading" aria-level="3">Automatic upgrades</td></tr></thead></table>
     <dl><dt></dt><dd>
       <label><input id="fluxer-auto-upgrade-enabled" type="checkbox" disabled> Enable automatic upgrades</label>
       <p>Automatic upgrades are off by default. Fluxer checks for a supported upgrade to the bundled release every day at 04:00 NAS time.</p>
@@ -66,30 +70,31 @@ Markdown="false"
       <p>The check skips stopped instances and instances that need recovery. A manual restore turns this setting off.</p>
       <p>The check does not retry a release after a failed upgrade. Select Upgrade Fluxer to retry it. Unraid notifies you when a scheduled upgrade fails.</p>
     </dd></dl>
-    <dl><dt>Last attempted release</dt><dd><code id="fluxer-auto-upgrade-attempt"></code></dd></dl>
-    <dl><dt></dt><dd><input id="fluxer-auto-upgrade-save" type="submit" value="Save automatic upgrades" data-fluxer-action disabled></dd></dl>
+    <dl><dt>Last attempted release:</dt><dd><code id="fluxer-auto-upgrade-attempt"></code></dd></dl>
+    <dl><dt></dt><dd><input id="fluxer-auto-upgrade-save" type="submit" value="Save automatic upgrades" data-fluxer-action disabled><p class="fluxer-feedback" role="status"></p></dd></dl>
   </form>
   <div id="fluxer-restore" hidden>
-    <table class="unraid"><thead><tr><td>Restore from backup</td></tr></thead></table>
+    <table class="unraid" role="presentation"><thead><tr><td role="heading" aria-level="3">Restore from backup</td></tr></thead></table>
     <p id="fluxer-restore-message" role="status"></p>
     <dl><dt><label for="fluxer-restore-select">Backup:</label></dt><dd><select id="fluxer-restore-select" disabled></select></dd></dl>
-    <dl><dt></dt><dd><input id="fluxer-restore-button" type="button" value="Restore backup" data-fluxer-action disabled></dd></dl>
+    <dl><dt></dt><dd><input id="fluxer-restore-button" type="button" value="Restore backup" data-fluxer-action disabled><p id="fluxer-restore-feedback" class="fluxer-feedback" role="status"></p></dd></dl>
     <dl id="fluxer-restore-preserved-row" hidden><dt>Preserved projects:</dt><dd>
       <ul id="fluxer-restore-preserved"></ul>
       <p>A restore moves the project it replaces to one of these folders. Fluxer never deletes them. Delete a folder yourself when you no longer need its data.</p>
     </dd></dl>
+    <p>The list shows backup times in the time zone of this browser. For a custom layout or a backup kept elsewhere, use the <a href="https://github.com/mvandenbulcke/fluxer-unraid/blob/main/docs/manual-deployment.md#recover-from-an-upgrade" target="_blank" rel="noopener noreferrer">manual restore guide</a>.</p>
   </div>
   <form id="fluxer-retention" hidden>
-    <table class="unraid"><thead><tr><td>Backup retention</td></tr></thead></table>
+    <table class="unraid" role="presentation"><thead><tr><td role="heading" aria-level="3">Backup retention</td></tr></thead></table>
     <dl><dt><label for="fluxer-retention-days">Retention period (days):</label></dt><dd>
       <input id="fluxer-retention-days" name="days" type="number" min="0" max="3650" step="1" required disabled>
       <p>Use 0 to keep all backups. Cleanup runs daily at 04:15 in the NAS time zone.</p>
       <p>Cleanup keeps the newest complete backup, older backups without a completion record, and projects preserved by a restore.</p>
       <p>Cleanup logs each removed backup and each skipped run in /var/log/fluxer-unraid.log.</p>
     </dd></dl>
-    <dl><dt></dt><dd><input id="fluxer-retention-save" type="submit" value="Save retention" data-fluxer-action disabled></dd></dl>
+    <dl><dt></dt><dd><input id="fluxer-retention-save" type="submit" value="Save retention" data-fluxer-action disabled><p class="fluxer-feedback" role="status"></p></dd></dl>
   </form>
-  <dl><dt></dt><dd><input id="fluxer-show-token" type="button" value="Show setup token" disabled></dd></dl>
+  <dl><dt></dt><dd><input id="fluxer-show-token" type="button" value="Show setup token" disabled><p id="fluxer-setup-token-feedback" class="fluxer-feedback" role="status"></p></dd></dl>
   <dl id="fluxer-setup-token-row" hidden><dt><label for="fluxer-setup-token">Setup token:</label></dt><dd><input id="fluxer-setup-token" type="text" readonly autocomplete="off" spellcheck="false"><p>Use this token to create the first administrator account in Fluxer.</p></dd></dl>
 </div>
 
@@ -98,6 +103,7 @@ Markdown="false"
 #fluxer-manager input[type="text"], #fluxer-manager input[type="email"], #fluxer-manager input[type="password"] { width: min(100%, 34rem); box-sizing: border-box; }
 #fluxer-manager #fluxer-status { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 24rem; overflow-y: auto; }
 #fluxer-manager #fluxer-message { min-height: 1.5em; white-space: pre-wrap; overflow-wrap: anywhere; }
+#fluxer-manager .fluxer-feedback { margin: .25rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 #fluxer-manager #fluxer-open { margin-left: .75rem; }
 </style>
 
@@ -106,7 +112,11 @@ Markdown="false"
   'use strict';
   var root = document.getElementById('fluxer-manager');
   var message = document.getElementById('fluxer-message');
+  var feedback = message;
   var output = document.getElementById('fluxer-status');
+  var polling = document.getElementById('fluxer-polling');
+  var actionResult = document.getElementById('fluxer-action-result');
+  var logPath = '/var/log/fluxer-unraid.log';
   var autoUpgradeForm = document.getElementById('fluxer-auto-upgrade');
   var autoUpgradeInput = document.getElementById('fluxer-auto-upgrade-enabled');
   var autoUpgradeSave = document.getElementById('fluxer-auto-upgrade-save');
@@ -132,12 +142,26 @@ Markdown="false"
   var restore = {};
   var operationRequest = null;
   var pollTimer = null;
+  var startSeen = false;
+  var settleUntil = 0;
 
   function text(value) { return typeof value === 'string' ? value : ''; }
-  function showMessage(value, error) {
+  // Shows a result next to the control that started it. Page-wide errors use the top message.
+  function showMessage(value, error, target) {
+    var element = target || message;
+    if (feedback !== element) {
+      feedback.textContent = '';
+      feedback.classList.remove('red-text');
+      feedback = element;
+    }
     statusError = false;
-    message.textContent = value;
-    message.className = error ? 'red-text' : '';
+    element.textContent = value;
+    element.classList.toggle('red-text', error === true);
+  }
+  // The controller reports times in UTC. Show them in the time zone of this browser.
+  function localTime(value) {
+    var date = new Date(text(value));
+    return isNaN(date.getTime()) ? text(value) : date.toLocaleString();
   }
   function needsRecovery(info) {
     return info.phase === 'recovery' || info.state === 'interrupted';
@@ -179,7 +203,8 @@ Markdown="false"
     autoUpgradeInput.disabled = value || !arrayStarted || autoUpgradeEnabled === null;
     autoUpgradeSave.disabled = autoUpgradeInput.disabled;
     document.getElementById('fluxer-show-token').disabled = value || !configured;
-    document.getElementById('fluxer-polling').hidden = !value;
+    polling.textContent = 'The status refreshes every 5 seconds while an action runs.';
+    polling.hidden = !value;
   }
   async function request(action, fields = new URLSearchParams()) {
     fields.set('action', action);
@@ -202,9 +227,9 @@ Markdown="false"
   function stopPolling() {
     if (pollTimer !== null) { clearTimeout(pollTimer); pollTimer = null; }
   }
-  function schedulePoll() {
+  function schedulePoll(delay) {
     stopPolling();
-    pollTimer = setTimeout(refreshStatus, 5000);
+    pollTimer = setTimeout(refreshStatus, delay || 5000);
   }
   function renderOperationMessage(id, info) {
     var element = document.getElementById(id);
@@ -213,6 +238,17 @@ Markdown="false"
       element.textContent = value;
     }
     element.className = info.state === 'failed' || info.state === 'interrupted' ? 'red-text' : '';
+  }
+  function renderAction(info) {
+    var labels = { start: 'Start', stop: 'Stop', autostart: 'Automatic start' };
+    var value = '';
+    if (labels[info.action] && info.state !== 'idle') {
+      var when = localTime(info.state === 'running' ? info.started_at : info.finished_at || info.started_at);
+      value = labels[info.action] + (when ? ', ' + when : '') + ': ' + text(info.message);
+      if (info.state === 'failed') { value += ' Details are in ' + logPath + '.'; }
+    }
+    if (actionResult.textContent !== value) { actionResult.textContent = value; }
+    actionResult.classList.toggle('red-text', info.state === 'failed');
   }
   function renderUpgrade() {
     document.getElementById('fluxer-upgrade').hidden = !configured && !needsRecovery(upgrade);
@@ -233,14 +269,15 @@ Markdown="false"
       var item = document.createElement('li');
       var path = document.createElement('code');
       path.textContent = text(project.path);
-      item.append(path, ' · ' + preservedOrigin(project) + ' · ' + text(project.created_at));
+      item.append(path, ' · ' + preservedOrigin(project) + ' · ' + localTime(project.created_at));
       return item;
     }));
     document.getElementById('fluxer-restore-preserved-row').hidden = preserved.length === 0;
     var selected = restoreSelect.value;
     var options = backups.map(function (backup) {
-      var label = 'Fluxer ' + backup.release + ' · ' + backup.created_at;
+      var label = 'Fluxer ' + backup.release + ' · ' + localTime(backup.created_at);
       var option = new Option(backup.available === true ? label : label + ' · ' + (text(backup.reason) || 'Unavailable'), backup.id);
+      option.title = text(backup.created_at);
       option.disabled = backup.available !== true;
       return option;
     });
@@ -263,6 +300,7 @@ Markdown="false"
       upgrade = data.upgrade || {};
       var restoreId = restore.request_id;
       restore = data.restore || {};
+      var action = data.action || {};
       var autoUpgrade = data.auto_upgrade || {};
       autoUpgradeEnabled = typeof autoUpgrade.enabled === 'boolean' ? autoUpgrade.enabled : null;
       var lastAttempt = text(autoUpgrade.last_attempt);
@@ -276,13 +314,17 @@ Markdown="false"
       if (!configured || restore.request_id !== restoreId) { clearSetupToken(); }
       renderUpgrade();
       renderRestore();
-      document.getElementById('fluxer-configure').hidden = configured || needsRecovery(upgrade) || needsRecovery(restore);
+      renderAction(action);
+      // With the array stopped, the saved settings are out of reach. Setup would not find them.
+      document.getElementById('fluxer-configure').hidden = configured || !arrayStarted || needsRecovery(upgrade) || needsRecovery(restore);
       document.getElementById('fluxer-tokens').hidden = !configured;
       document.getElementById('fluxer-tunnel-route').hidden = !configured;
       document.getElementById('fluxer-prerequisites').hidden = ready;
-      document.getElementById('fluxer-compose-required').hidden = prerequisites.compose === true;
+      document.getElementById('fluxer-compose-required').hidden = prerequisites.compose === true || prerequisites.compose_status === 'outdated';
+      document.getElementById('fluxer-compose-outdated').hidden = prerequisites.compose_status !== 'outdated';
       document.getElementById('fluxer-array-required').hidden = prerequisites.array_started === true;
-      output.textContent = text(data.status);
+      var status = text(data.status);
+      if (output.textContent !== status) { output.textContent = status; }
       var open = document.getElementById('fluxer-open');
       if (typeof data.url === 'string' && /^https:\/\/[a-z0-9.-]+$/.test(data.url)) {
         open.href = data.url;
@@ -291,19 +333,32 @@ Markdown="false"
         document.getElementById('fluxer-route-origin').textContent = data.url.slice(8);
       } else { open.hidden = true; }
       if (operationRequest !== null) {
-        var result = data[operationRequest.action] || {};
-        if (result.request_id === operationRequest.id) {
+        var tracked = operationRequest;
+        var result = tracked.action === 'start' || tracked.action === 'stop' ? action : data[tracked.action] || {};
+        if (tracked.id && result.request_id === tracked.id) {
           operationRequest = null;
-          showMessage('', false);
-        } else if (Date.now() >= operationRequest.deadline) {
+          startSeen = startSeen || tracked.action === 'start';
+          if (feedback === tracked.feedback) { showMessage('', false, tracked.feedback); }
+        } else if (Date.now() >= tracked.deadline) {
           operationRequest = null;
-          showMessage('The controller did not report a result. Refresh the status and check the controller log.', true);
+          showMessage('The controller did not report a result. Refresh the status and check ' + logPath + '.', true, tracked.feedback);
         }
       }
       var pending = data.pending === true || operationRequest !== null;
       setBusy(pending);
+      // After a start that this page saw, keep reading the status while the health checks start.
+      if (action.state === 'running' && (action.action === 'start' || action.action === 'autostart')) { startSeen = true; }
+      if (startSeen && action.state !== 'running') {
+        startSeen = false;
+        if (action.state === 'completed') { settleUntil = Date.now() + 300000; }
+      }
+      var settling = !pending && Date.now() < settleUntil && /health: starting|: Restarting|: Created/.test(status);
       if (pending) { schedulePoll(); }
-      else { stopPolling(); }
+      else if (settling) {
+        polling.textContent = 'The status refreshes every 10 seconds while the services start.';
+        polling.hidden = false;
+        schedulePoll(10000);
+      } else { stopPolling(); }
     } catch (error) {
       if (read !== statusRead) { return; }
       showMessage(error.message, true);
@@ -314,19 +369,20 @@ Markdown="false"
   async function save(form, action) {
     if (busy) { return; }
     var fields = new URLSearchParams(new FormData(form));
+    var target = form.querySelector('.fluxer-feedback') || message;
     if (action === 'auto_upgrade_set') { fields.set('enabled', autoUpgradeInput.checked ? 'on' : 'off'); }
     submitting = true;
     statusRead++;
     setBusy(true);
-    showMessage('Save requested.', false);
+    showMessage('Save requested.', false, target);
     try {
       var data = await request(action, fields);
       if (action === 'retention_set') { retentionEdited = false; }
       if (action === 'auto_upgrade_set') { autoUpgradeEdited = false; }
       form.querySelectorAll('input[type="password"]').forEach(function (input) { input.value = ''; });
-      showMessage(text(data.message), false);
+      showMessage(text(data.message), false, target);
     } catch (error) {
-      showMessage(error.message, true);
+      showMessage(error.message, true, target);
     } finally {
       submitting = false;
       await refreshStatus();
@@ -359,15 +415,14 @@ Markdown="false"
     var requested = {
       start: 'Start requested.', stop: 'Stop requested.', upgrade: 'Upgrade requested.', restore: 'Restore requested.'
     };
-    showMessage(requested[action], false);
+    var target = document.getElementById(action === 'upgrade' || action === 'restore' ? 'fluxer-' + action + '-feedback' : 'fluxer-action-feedback');
+    showMessage(requested[action], false, target);
     try {
       var data = await request(action, fields);
-      if (action === 'upgrade' || action === 'restore') {
-        operationRequest = { action: action, id: data.request_id, deadline: Date.now() + 30000 };
-      }
-      showMessage(text(data.message), false);
+      operationRequest = { action: action, id: text(data.request_id), deadline: Date.now() + 30000, feedback: target };
+      showMessage(text(data.message), false, target);
     } catch (error) {
-      showMessage(error.message, true);
+      showMessage(error.message, true, target);
     } finally {
       submitting = false;
       schedulePoll();
@@ -390,7 +445,7 @@ Markdown="false"
     if (restoreButton.disabled) { return; }
     var backup = restore.backups.find(function (option) { return option.id === restoreSelect.value; });
     if (!backup || backup.available !== true) { return; }
-    var prompt = 'Restore this Fluxer backup?\n\nFluxer ' + backup.release + ' · ' + backup.created_at + '\n\n' +
+    var prompt = 'Restore this Fluxer backup?\n\nFluxer ' + backup.release + ' · ' + localTime(backup.created_at) + '\n\n' +
       'Fluxer will be offline during the restore. ' +
       'The restore removes data created after this backup from the active instance. ' +
       'If the current project exists, the restore keeps it in a separate folder.';
@@ -398,12 +453,14 @@ Markdown="false"
   });
   document.getElementById('fluxer-show-token').addEventListener('click', async function () {
     var restoreId = restore.request_id;
+    var target = document.getElementById('fluxer-setup-token-feedback');
     try {
       var data = await request('setup_token');
       if (busy || !configured || restore.request_id !== restoreId) { return; }
+      if (feedback === target) { showMessage('', false, target); }
       setupToken.value = text(data.token);
       setupTokenRow.hidden = false;
-    } catch (error) { showMessage(error.message, true); }
+    } catch (error) { showMessage(error.message, true, target); }
   });
   window.addEventListener('pagehide', stopPolling);
   refreshStatus();

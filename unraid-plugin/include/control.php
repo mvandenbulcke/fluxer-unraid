@@ -5,6 +5,9 @@ const FLUXER_PLUGIN = '/usr/local/emhttp/plugins/fluxer';
 const FLUXER_PROJECT = '/mnt/user/appdata/fluxer';
 const FLUXER_LOG = '/var/log/fluxer-unraid.log';
 const FLUXER_UPGRADE_PENDING = FLUXER_PROJECT . '-upgrades/pending';
+const FLUXER_BUSY = 'Another Fluxer operation is in progress. Wait for it to finish.';
+
+require __DIR__ . '/lib.php';
 
 ini_set('display_errors', '0');
 header('Content-Type: application/json; charset=utf-8');
@@ -71,7 +74,7 @@ function command(array $arguments, int $timeout = 30): array
                 proc_terminate($process, 9);
             }
             $exit = 124;
-            $text = 'The controller did not respond within 30 seconds.';
+            $text = "The controller did not respond within $timeout seconds.";
             break;
         }
         usleep(50000);
@@ -94,93 +97,16 @@ function helper(array $arguments): array
     return command(array_merge([$path], $arguments));
 }
 
-function releaseValue(mixed $value): ?string
-{
-    return is_string($value) && preg_match('/\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\z/', $value) ? $value : null;
-}
-
-function backupId(mixed $value): ?string
-{
-    return is_string($value) && preg_match('/\Abackup-[A-Za-z0-9]{6}\z/', $value) ? $value : null;
-}
-
-function isoTime(mixed $value): bool
-{
-    return is_string($value) && preg_match('/\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\z/', $value) === 1;
-}
-
 function operationInfo(string $action): array
 {
     [$code, $text] = helper([$action . '_info']);
-    $info = $code === 0 ? json_decode($text, true) : null;
-    $states = ['idle', 'unavailable', 'ready', 'running', 'completed', 'failed', 'interrupted'];
-    if (!is_array($info) || !in_array($info['state'] ?? null, $states, true)) {
-        $info = [
-            'state' => 'unavailable',
-            'message' => $action === 'upgrade' ? 'The upgrade status is not available.' : 'The controller cannot read the restore status.',
-        ];
-    }
-    $requestId = $info['request_id'] ?? null;
-    $status = [
-        'available' => ($info['available'] ?? false) === true,
-        'state' => $info['state'],
-        'message' => is_string($info['message'] ?? null) ? $info['message'] : '',
-        'phase' => is_string($info['phase'] ?? null) ? $info['phase'] : null,
-        'request_id' => is_string($requestId) && preg_match('/\A[a-f0-9]{32}\z/', $requestId) ? $requestId : null,
-    ];
-    if ($action === 'upgrade') {
-        $status['installed'] = releaseValue($info['installed'] ?? null);
-        $status['target'] = releaseValue($info['target'] ?? null);
-        $status['backup'] = is_string($info['backup'] ?? null) ? $info['backup'] : null;
-        $status['available'] = $status['available'] && $status['target'] !== null;
-        return $status;
-    }
-
-    $backups = [];
-    $usable = false;
-    foreach (is_array($info['backups'] ?? null) ? $info['backups'] : [] as $backup) {
-        if (!is_array($backup)) {
-            continue;
-        }
-        $id = backupId($backup['id'] ?? null);
-        $release = releaseValue($backup['release'] ?? null);
-        $time = $backup['created_at'] ?? null;
-        if ($id !== null && $release !== null && isoTime($time)) {
-            $available = ($backup['available'] ?? false) === true;
-            $reason = is_string($backup['reason'] ?? null) ? $backup['reason'] : null;
-            $backups[] = ['id' => $id, 'release' => $release, 'created_at' => $time, 'available' => $available, 'reason' => $reason];
-            $usable = $usable || $available;
-        }
-    }
-    $preserved = [];
-    $origins = ['restore', 'failed_restore', 'failed_upgrade', 'recovery', 'unknown'];
-    foreach (is_array($info['preserved_projects'] ?? null) ? $info['preserved_projects'] : [] as $project) {
-        if (!is_array($project)) {
-            continue;
-        }
-        $path = $project['path'] ?? null;
-        $origin = $project['origin'] ?? null;
-        $time = $project['created_at'] ?? null;
-        if (is_string($path) && preg_match('#/displaced-[A-Za-z0-9]{6}/project\z#', $path) && in_array($origin, $origins, true) && isoTime($time)) {
-            $preserved[] = [
-                'path' => $path,
-                'origin' => $origin,
-                'restore_id' => backupId($project['restore_id'] ?? null),
-                'replaced_id' => backupId($project['replaced_id'] ?? null),
-                'created_at' => $time,
-            ];
-        }
-    }
-    $status['backups'] = $backups;
-    $status['available'] = $status['available'] && $usable;
-    $status['preserved'] = is_string($info['preserved'] ?? null) ? $info['preserved'] : null;
-    $status['preserved_projects'] = $preserved;
-    return $status;
+    return normaliseOperationInfo($action, $code === 0 ? json_decode($text, true) : null);
 }
 
-function upgradeNeedsRecovery(array $info): bool
+function actionInfo(): array
 {
-    return $info['phase'] === 'recovery' || $info['state'] === 'interrupted';
+    [$code, $text] = helper(['action_info']);
+    return normaliseActionInfo($code === 0 ? json_decode($text, true) : null);
 }
 
 function retentionInfo(): ?array
@@ -211,84 +137,47 @@ function prerequisites(): array
             break;
         }
     }
-    $compose = false;
-    if ($docker !== null) {
-        [$code, $version] = command([$docker, 'compose', 'version', '--short'], 5);
-        $compose = $code === 0 && version_compare(ltrim(trim($version), 'v'), '2.24.4', '>=');
-    }
+    [$code, $version] = $docker !== null ? command([$docker, 'compose', 'version', '--short'], 5) : [null, ''];
+    $compose = composeStatus($code, $version);
     $var = @parse_ini_file('/var/local/emhttp/var.ini', false, INI_SCANNER_RAW) ?: [];
     return [
-        'compose' => $compose,
+        'compose' => $compose === 'ok',
+        'compose_status' => $compose,
         'array_started' => ($var['mdState'] ?? '') === 'STARTED',
     ];
 }
 
 function requireReady(array $ready): void
 {
+    if ($ready['compose_status'] === 'outdated') {
+        reply(['ok' => false, 'message' => 'Update Docker Compose to version 2.24.4 or newer.'], 409);
+    }
     if (!$ready['compose']) {
-        reply(['ok' => false, 'message' => 'Install Docker Compose before you start Fluxer.'], 409);
+        reply(['ok' => false, 'message' => 'Install Compose Manager Plus from Apps before you continue.'], 409);
     }
     if (!$ready['array_started']) {
-        reply(['ok' => false, 'message' => 'Start the Unraid array before you configure Fluxer.'], 409);
+        reply(['ok' => false, 'message' => 'Start the Unraid array before you continue.'], 409);
     }
 }
 
-function validDomain(string $value): bool
+function requireIdle(): void
 {
-    if (strlen($value) > 253 || strpos($value, '.') === false) {
-        return false;
+    if (actionInfo()['locked']) {
+        reply(['ok' => false, 'message' => FLUXER_BUSY], 409);
     }
-    foreach (explode('.', $value) as $label) {
-        if (!preg_match('/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/D', $label)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-function validNasAddress(string $value): bool
-{
-    if (!filter_var($value, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
-        return false;
-    }
-    $octets = array_map('intval', explode('.', $value));
-    return $octets[0] === 10
-        || ($octets[0] === 172 && $octets[1] >= 16 && $octets[1] <= 31)
-        || ($octets[0] === 192 && $octets[1] === 168)
-        || ($octets[0] === 100 && $octets[1] >= 64 && $octets[1] <= 127);
-}
-
-function savedValue(string $name): ?string
-{
-    if (!in_array($name, ['FLUXER_DOMAIN', 'FLUXER_SETUP_TOKEN'], true)) {
-        return null;
-    }
-    $file = @fopen(FLUXER_PROJECT . '/.env', 'r');
-    if ($file === false) {
-        return null;
-    }
-    $value = null;
-    while (($line = fgets($file)) !== false) {
-        if (str_starts_with($line, $name . '=')) {
-            $candidate = trim(substr($line, strlen($name) + 1));
-            if (strlen($candidate) >= 2 && (($candidate[0] === "'" && substr($candidate, -1) === "'") || ($candidate[0] === '"' && substr($candidate, -1) === '"'))) {
-                $candidate = substr($candidate, 1, -1);
-            }
-            $value = $candidate;
-        }
-    }
-    fclose($file);
-    return $value;
 }
 
 function token(string $name, bool $required): string
 {
     $value = field($name);
-    if ($value === '' && !$required) {
-        return '';
+    $label = 'Cloudflare DNS token';
+    if ($name === 'tunnel_token') {
+        $value = tunnelTokenFromCommand($value);
+        $label = 'Cloudflare Tunnel token';
     }
-    if (strlen($value) < 20 || strlen($value) > 8192 || !preg_match('/^[A-Za-z0-9_+\/=.-]+$/D', $value)) {
-        reply(['ok' => false, 'message' => $value === '' ? 'Enter both Cloudflare tokens before you save setup.' : 'The token contains invalid characters.'], 400);
+    $error = tokenError($label, $value, $required);
+    if ($error !== null) {
+        reply(['ok' => false, 'message' => $error], 400);
     }
     return $value;
 }
@@ -345,15 +234,16 @@ if ($action === 'status') {
     [$code, $text] = helper(['status']);
     $upgrade = operationInfo('upgrade');
     $restore = operationInfo('restore');
-    $domain = savedValue('FLUXER_DOMAIN');
+    $actionInfo = actionInfo();
+    $domain = savedValue('FLUXER_DOMAIN', FLUXER_PROJECT . '/.env');
     reply([
         'ok' => true,
         'configured' => is_file(FLUXER_PROJECT . '/.env'),
         'prerequisites' => $ready,
         'exit_code' => $code,
         'status' => $text,
-        'pending' => strpos($text, 'Operation in progress.') !== false
-            || $upgrade['state'] === 'running' || $restore['state'] === 'running',
+        'pending' => statusPending($actionInfo, $upgrade, $restore),
+        'action' => $actionInfo,
         'upgrade' => $upgrade,
         'restore' => $restore,
         'retention' => retentionInfo(),
@@ -363,7 +253,7 @@ if ($action === 'status') {
 }
 
 if ($action === 'setup_token') {
-    $value = savedValue('FLUXER_SETUP_TOKEN');
+    $value = savedValue('FLUXER_SETUP_TOKEN', FLUXER_PROJECT . '/.env');
     if ($value === null || !preg_match('/^[A-Za-z0-9_-]{32,256}$/D', $value)) {
         reply(['ok' => false, 'message' => 'The setup token is not available.'], 409);
     }
@@ -375,13 +265,13 @@ if ($action === 'configure') {
     if ($configured) {
         reply(['ok' => false, 'message' => 'Setup already exists. Use Save tokens to change the Cloudflare tokens.'], 409);
     }
-    $domain = field('domain');
+    $domain = strtolower(field('domain'));
     $email = field('email');
     $nas = field('nas_ip');
     if (!validDomain($domain)) {
-        reply(['ok' => false, 'message' => 'Enter a lowercase domain without a scheme, port, or path.'], 400);
+        reply(['ok' => false, 'message' => 'Enter a domain without a scheme, port, or path.'], 400);
     }
-    if (!filter_var($email, FILTER_VALIDATE_EMAIL) || !preg_match('/^[a-zA-Z0-9@._+%\-]+$/D', $email)) {
+    if (!validEmail($email)) {
         reply(['ok' => false, 'message' => 'Enter an email address for certificate notices.'], 400);
     }
     if (!validNasAddress($nas)) {
@@ -395,7 +285,7 @@ if ($action === 'configure') {
         reply(['ok' => false, 'message' => 'The setup command failed.', 'detail' => $text, 'exit_code' => $code], 500);
     }
     saveTokens($dns, $tunnel);
-    reply(['ok' => true, 'message' => 'Setup saved. Configure the tunnel hostname, then select Start Fluxer.']);
+    reply(['ok' => true, 'message' => 'Setup saved. Select Start Fluxer, then add the public hostname shown under Cloudflare Tunnel route.']);
 }
 
 if ($action === 'retention_set') {
@@ -433,21 +323,35 @@ if (!$configured && $action !== 'restore') {
 }
 
 if ($action === 'save_tokens') {
-    saveTokens(token('dns_token', false), token('tunnel_token', false));
+    $dns = token('dns_token', false);
+    $tunnel = token('tunnel_token', false);
+    if ($dns === '' && $tunnel === '') {
+        reply(['ok' => false, 'message' => 'Enter a new token in at least one field.'], 400);
+    }
+    saveTokens($dns, $tunnel);
     reply(['ok' => true, 'message' => 'Tokens saved. Select Start Fluxer to apply them.']);
 }
 
+$arguments = [];
+$requestId = null;
 if ($action === 'start') {
     requireReady(prerequisites());
+    // The check also refuses while another operation holds the lock.
     [$code, $text] = helper(['check']);
     if ($code !== 0) {
         reply(['ok' => false, 'message' => $text !== '' ? $text : 'Fluxer is not ready to start.'], 409);
     }
 }
-$arguments = [];
-$requestId = null;
+if ($action === 'stop') {
+    requireIdle();
+}
+if ($action === 'start' || $action === 'stop') {
+    $requestId = bin2hex(random_bytes(16));
+    $arguments = [$requestId];
+}
 if ($action === 'upgrade') {
     requireReady(prerequisites());
+    requireIdle();
     $target = releaseValue(field('target'));
     $upgrade = operationInfo('upgrade');
     if ($target === null || $target !== $upgrade['target']) {
@@ -466,6 +370,7 @@ if ($action === 'restore') {
         reply(['ok' => false, 'message' => 'Select a valid backup.'], 400);
     }
     requireReady(prerequisites());
+    requireIdle();
     $restore = operationInfo('restore');
     $selected = array_values(array_filter($restore['backups'], fn (array $backup): bool => $backup['id'] === $id));
     if ($selected === []) {
