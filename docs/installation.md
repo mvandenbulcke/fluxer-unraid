@@ -264,7 +264,7 @@ Docker keeps the downloaded Fluxer images. List them with `docker image ls` and 
 
 ## Upgrade the Fluxer application
 
-New setups use Fluxer `2026.1114.195738`. The guided upgrade supports `2026.1102.205049` to `2026.1114.195738` with the managed Compose files and default data location. If you changed a managed file, added a Compose override, or changed the data path, use the manual procedure. [Manual deployment](manual-deployment.md#storage-and-updates)
+New setups use Fluxer `2026.1124.80040`. The guided upgrade supports `2026.1102.205049` and `2026.1114.195738` to `2026.1124.80040` with the managed Compose files and default data location. If you changed a managed file, added a Compose override, or changed the data path, use the manual procedure. [Manual deployment](manual-deployment.md#storage-and-updates)
 
 Keep a separate backup on another disk before the upgrade. The plugin also needs space for its local copy and for the new container images.
 

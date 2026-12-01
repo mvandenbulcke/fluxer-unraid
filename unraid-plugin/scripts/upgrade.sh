@@ -53,35 +53,84 @@ check_upgrade_pending() {
   fi
 }
 
-release_version() {
-  [[ -f "$1" && ! -L "$1" ]] || return 1
-  jq -er '.release | strings | select(test("^[0-9]{4}\\.[0-9]{4}\\.[0-9]{6}$"))' "$1" 2>/dev/null
+# Fluxer releases are dates and times, such as 2026.1114.195738. Upstream drops the leading zeros
+# of the time, as in 2026.1124.80040, so the parts compare as numbers, not as text.
+valid_release() { [[ "$1" =~ ^[0-9]{4}\.[0-9]{4}\.[0-9]{1,6}$ ]]; }
+release_before() {
+  local year month time other_year other_month other_time
+  valid_release "$1" && valid_release "$2" || return 1
+  IFS=. read -r year month time <<< "$1"
+  IFS=. read -r other_year other_month other_time <<< "$2"
+  (( 10#$year < 10#$other_year ||
+     (10#$year == 10#$other_year && (10#$month < 10#$other_month ||
+       (10#$month == 10#$other_month && 10#$time < 10#$other_time))) ))
 }
 
+release_version() {
+  [[ -f "$1" && ! -L "$1" ]] || return 1
+  jq -er '.release | strings | select(test("^[0-9]{4}\\.[0-9]{4}\\.[0-9]{1,6}$"))' "$1" 2>/dev/null
+}
+
+# upgrade.tsv has one block for each supported source release, separated by a blank line. A block
+# starts with the source and target releases, separated by a tab. Each of the 8 deployment files
+# then has a line with its path, source SHA256 and target SHA256. All blocks share one target.
+# Usage: read_upgrade_manifest [SOURCE]. It checks every block and selects the block for SOURCE,
+# or the first block without one. It fails when the file is invalid or has no block for SOURCE.
 read_upgrade_manifest() {
-  local path previous next extra seen=' '
+  local wanted=${1:-} line path previous next extra source target='' seen=' ' sources=' '
+  local count=0 blocks=0 in_block=false selected=false
   upgrade_paths=()
   upgrade_previous_hashes=()
   upgrade_next_hashes=()
+  upgrade_source=''
+  upgrade_target=''
   [[ -f "$upgrade_manifest" && ! -L "$upgrade_manifest" ]] || return 1
-  {
-    IFS=$'\t' read -r upgrade_source upgrade_target extra || return 1
-    [[ -z "$extra" && "$upgrade_source" =~ ^[0-9]{4}\.[0-9]{4}\.[0-9]{6}$ &&
-       "$upgrade_target" =~ ^[0-9]{4}\.[0-9]{4}\.[0-9]{6}$ && "$upgrade_source" < "$upgrade_target" ]] || return 1
-    while IFS=$'\t' read -r path previous next extra || [[ -n "$path" ]]; do
-      case "$path" in
-        docker-compose.yml|docker-compose.proxy.yml|compose.unraid.yml|compose.ingress.yml|compose.voice-direct.yml|Caddyfile|.env.example|UPSTREAM.json) ;;
-        *) return 1 ;;
-      esac
-      [[ "$seen" != *" $path "* && -z "$extra" &&
-         "$previous" =~ ^[0-9a-f]{64}$ && "$next" =~ ^[0-9a-f]{64}$ ]] || return 1
-      seen+="$path "
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ -z "$line" ]]; then
+      if [[ "$in_block" == true ]]; then
+        [[ $count == 8 ]] || return 1
+        in_block=false
+        blocks=$((blocks + 1))
+      fi
+      continue
+    fi
+    if [[ "$in_block" == false ]]; then
+      IFS=$'\t' read -r source next extra <<< "$line"
+      [[ -z "$extra" && "$sources" != *" $source "* ]] && release_before "$source" "$next" || return 1
+      [[ -z "$target" || "$next" == "$target" ]] || return 1
+      target=$next
+      sources+="$source "
+      in_block=true
+      count=0
+      seen=' '
+      selected=false
+      if [[ -z "$upgrade_source" && ( -z "$wanted" || "$wanted" == "$source" ) ]]; then
+        selected=true
+        upgrade_source=$source
+        upgrade_target=$target
+      fi
+      continue
+    fi
+    IFS=$'\t' read -r path previous next extra <<< "$line"
+    case "$path" in
+      docker-compose.yml|docker-compose.proxy.yml|compose.unraid.yml|compose.ingress.yml|compose.voice-direct.yml|Caddyfile|.env.example|UPSTREAM.json) ;;
+      *) return 1 ;;
+    esac
+    [[ "$seen" != *" $path "* && -z "$extra" &&
+       "$previous" =~ ^[0-9a-f]{64}$ && "$next" =~ ^[0-9a-f]{64}$ ]] || return 1
+    seen+="$path "
+    count=$((count + 1))
+    if [[ "$selected" == true ]]; then
       upgrade_paths+=("$path")
       upgrade_previous_hashes+=("$previous")
       upgrade_next_hashes+=("$next")
-    done
-  } < "$upgrade_manifest"
-  [[ ${#upgrade_paths[@]} == 8 ]]
+    fi
+  done < "$upgrade_manifest"
+  if [[ "$in_block" == true ]]; then
+    [[ $count == 8 ]] || return 1
+    blocks=$((blocks + 1))
+  fi
+  [[ $blocks -gt 0 && -n "$upgrade_source" ]]
 }
 
 upgrade_hash_matches() {
@@ -234,7 +283,7 @@ upgrade_info() {
       state=idle
       message='The project already uses the bundled Fluxer release.'
     fi
-  elif ! read_upgrade_manifest || [[ "$installed" != "$upgrade_source" || "$target" != "$upgrade_target" ]]; then
+  elif ! read_upgrade_manifest "$installed" || [[ "$installed" != "$upgrade_source" || "$target" != "$upgrade_target" ]]; then
     state=unavailable
     message='There is no supported automatic upgrade for this project. See the manual upgrade guide.'
   else
@@ -495,12 +544,12 @@ install_upgrade_file() {
 
 # Usage: run_upgrade RELEASE [REQUEST_ID [scheduled]]
 run_upgrade() {
-  local expected=$1 index path error running env_digest backup_final marker
+  local expected=$1 installed index path error running env_digest backup_final marker
   local candidate_args=(--project-directory "$project_dir" --env-file "$project_dir/.env")
   upgrade_request_id=${2:-}
   upgrade_scheduled=false
   if [[ "${3:-}" == scheduled ]]; then upgrade_scheduled=true; fi
-  [[ "$expected" =~ ^[0-9]{4}\.[0-9]{4}\.[0-9]{6}$ ]] || fail 'Select a valid bundled Fluxer release.'
+  valid_release "$expected" || fail 'Select a valid bundled Fluxer release.'
   [[ -z "$upgrade_request_id" || "$upgrade_request_id" =~ ^[0-9a-f]{32}$ ]] || fail 'The upgrade request ID is invalid.'
   command -v jq >/dev/null || fail 'The upgrade requires jq.'
   [[ -f "$project_dir/.env" ]] || fail 'Configure Fluxer before you upgrade it.'
@@ -528,8 +577,10 @@ run_upgrade() {
   read_upgrade_manifest || upgrade_fail 'The plugin does not have a valid upgrade manifest.'
   [[ "$upgrade_target" == "$expected" && $(release_version "$upgrade_bundle/UPSTREAM.json") == "$expected" ]] ||
     upgrade_fail 'The bundled release changed. Refresh the upgrade details.'
-  [[ $(release_version "$project_dir/UPSTREAM.json") == "$upgrade_source" ]] ||
+  installed=$(release_version "$project_dir/UPSTREAM.json") || installed=''
+  if [[ -z "$installed" ]] || ! read_upgrade_manifest "$installed"; then
     upgrade_fail 'The installed release is outside this upgrade path. Use the manual upgrade guide.'
+  fi
   error=$(upgrade_layout_error)
   [[ -z "$error" ]] || upgrade_fail "$error"
   error=$(upgrade_file_error)
@@ -566,8 +617,10 @@ run_upgrade() {
   check_local_upgrade_storage "$upgrade_stage/candidate.json"
   # The release can change images and settings, but not services, volumes, networks, mounts or ports.
   # The backup and recovery steps rely on the same layout before and after the upgrade.
-  if ! jq -es 'def layout: {name, services: (.services | keys), volumes, networks,
-    mounts: (.services | map_values({volumes, ports}))}; (.[0] | layout) == (.[1] | layout)' \
+  # The SELinux relabel option, such as :z, does not change which folder a bind mount uses.
+  if ! jq -es 'def mounts: if type == "array" then map(del(.bind.selinux) | if .bind == {} then del(.bind) else . end) else . end;
+    def layout: {name, services: (.services | keys), volumes, networks,
+    mounts: (.services | map_values({volumes: (.volumes | mounts), ports}))}; (.[0] | layout) == (.[1] | layout)' \
     "$upgrade_stage/current.json" "$upgrade_stage/candidate.json" >/dev/null 2>&1; then
     upgrade_fail 'The bundled upgrade changes the Compose layout. Use the manual upgrade guide.'
   fi

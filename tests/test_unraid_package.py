@@ -120,8 +120,8 @@ class UnraidPackageTests(unittest.TestCase):
         return output
 
     def write_upgrade_manifest(self, ingress_source=None):
-        self.write_source("UPSTREAM.json", b'{"release":"2026.1114.195738"}\n')
-        rows = ["2026.1102.205049\t2026.1114.195738"]
+        self.write_source("UPSTREAM.json", b'{"release":"2026.1124.80040"}\n')
+        rows = ["2026.1102.205049\t2026.1124.80040"]
         for name in UPGRADE_PATHS:
             digest = hashlib.sha256((self.source / name).read_bytes()).hexdigest()
             source = ingress_source if name == "compose.ingress.yml" and ingress_source else digest
@@ -310,12 +310,19 @@ class UnraidPackageTests(unittest.TestCase):
 
     def test_upgrade_manifest_rejects_duplicate_rows_and_wrong_release_order(self):
         rows = self.write_upgrade_manifest().decode().splitlines()
-        target = "2026.1114.195738"
+        target = "2026.1124.80040"
         for index, (case, broken, message) in enumerate((
             ("duplicate row", [*rows[:-1], rows[1]], "Unexpected or duplicate upgrade file: docker-compose.yml"),
             ("missing row", rows[:-1], "The upgrade manifest must cover all deployment files."),
             ("same release", [f"{target}\t{target}", *rows[1:]], "a newer target release"),
             ("older target", [f"{target}\t2026.1102.205049", *rows[1:]], "a newer target release"),
+            # As text, 2026.1124.195738 sorts before 2026.1124.80040, but its time is later.
+            ("later time", [f"2026.1124.195738\t{target}", *rows[1:]], "a newer target release"),
+            ("duplicate source", [*rows, "", *rows], "lists source release 2026.1102.205049 twice"),
+            ("other target", [*rows, "", "2026.1114.195738\t2026.1201.184727", *rows[1:]],
+             "The upgrade target must match the bundled Fluxer release."),
+            ("short block", [*rows, "", "2026.1114.195738\t" + target, *rows[1:-1]],
+             "The upgrade manifest must cover all deployment files."),
         )):
             with self.subTest(case=case):
                 self.write_source("unraid-plugin/upgrade.tsv", ("\n".join(broken) + "\n").encode())
@@ -324,6 +331,14 @@ class UnraidPackageTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stderr)
                 self.assertFalse(output.exists())
+
+    def test_upgrade_manifest_accepts_a_block_for_each_source_release(self):
+        rows = self.write_upgrade_manifest().decode().splitlines()
+        manifest = ("\n".join([*rows, "", "2026.1114.195738\t2026.1124.80040", *rows[1:]]) + "\n").encode()
+        self.write_source("unraid-plugin/upgrade.tsv", manifest)
+        self.build_successfully()
+        with tarfile.open(self.output / ARCHIVE_NAME, "r:gz") as archive:
+            self.assertEqual(archive.extractfile(str(PREFIX / "upgrade.tsv")).read(), manifest)
 
     def test_installer_rejects_archive_paths_outside_the_plugin_folder(self):
         if shutil.which("flock") is None:

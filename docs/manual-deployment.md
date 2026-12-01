@@ -11,7 +11,7 @@ Web:   Internet -> Cloudflare Tunnel -> Traefik -> Fluxer
 Calls: Internet / LAN clients -> router public IP -> NAS LAN address -> LiveKit
 ```
 
-This project includes the official Fluxer Compose bundle for release `2026.1114.195738`. `UPSTREAM.json` records the source and archive checksum. The three local Compose files add Unraid storage, Traefik, Cloudflare Tunnel, and call access.
+This project includes the official Fluxer Compose bundle for release `2026.1124.80040`, the last release with this multi-container layout. `UPSTREAM.json` records the source and archive checksum. The three local Compose files add Unraid storage, Traefik, Cloudflare Tunnel, and call access.
 
 ## Requirements
 
@@ -162,7 +162,7 @@ The native plugin replaces a `compose.ingress.yml` from an earlier plugin versio
 
 The plugin can check for a supported bundled application upgrade each day at 04:00 in the NAS time zone. This setting is off by default. Clear **Enable automatic upgrades** and select **Save automatic upgrades** before a manual update or recovery. [Automatic upgrades](installation.md#enable-automatic-upgrades)
 
-Use the guided upgrade for the supported release pair and default project layout. Use these manual steps for other release pairs, custom Compose files, external data, or a release that adds settings. [Guided upgrade](installation.md#upgrade-the-fluxer-application)
+Use the guided upgrade for the supported source releases and default project layout. Use these manual steps for other releases, custom Compose files, external data, or a release that adds settings. [Guided upgrade](installation.md#upgrade-the-fluxer-application)
 
 1. Download the target Fluxer Compose release to a separate folder. Read its release notes.
 2. Compare the new Compose files, `Caddyfile`, and `.env.example` with the files in `/mnt/user/appdata/fluxer`. Check storage mounts, LiveKit settings, and port bindings. Note each active setting that the new `.env.example` adds. Prepare any override changes in the separate folder.

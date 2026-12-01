@@ -8,6 +8,9 @@ Each version has an exact heading for the package builder. Release notes separat
 
 These changes are not yet tested on Unraid.
 
+- Bundle Fluxer release `2026.1124.80040`, the last release with the multi-container layout. It updates the images and adds no settings. Fluxer releases from `2026.1127` run as one container and are not supported yet.
+- The guided and scheduled upgrades now upgrade `2026.1102.205049` and `2026.1114.195738` to the bundled release. Releases with a time that has fewer than six digits, such as `2026.1124.80040`, are read and ordered correctly.
+- The upgrade ignores the SELinux relabel option `:z` that Fluxer now adds to its mounts, because it does not change which folders the containers use.
 - Traefik reads one fixed route from the Compose file and no longer mounts the Docker socket. **Start Fluxer** updates the managed ingress file and recreates Traefik and Cloudflare Tunnel. A new domain in `.env` also recreates Traefik, so it uses the new route.
 - Pin the Traefik and cloudflared images by digest. Add memory limits, and use the restart and log settings of the other services.
 - Refuse Start, automatic start, and upgrades when other users can change the project folder, or when it contains a symbolic link. The message shows the command that fixes the permissions. The command skips symbolic links and also makes the Traefik certificate file private again.

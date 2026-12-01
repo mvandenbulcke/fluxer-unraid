@@ -532,6 +532,59 @@ class UnraidUpgradeTests(UnraidUpgradeFixture, unittest.TestCase):
         self.write_manifest()
         self.assertTrue(self.info()["available"])
 
+    def test_upgrade_uses_the_manifest_block_for_the_installed_release(self):
+        other = "2026.1114.195738"
+        other_files = {name: self.versioned_contents(name, other) for name in self.original}
+        rows = [*self.manifest_rows(other, other_files), "", *self.manifest_rows()]
+        self.write_manifest(rows)
+        status = self.info()
+        self.assertEqual((status["installed"], status["state"], status["available"]), (SOURCE, "ready", True), status)
+        result = self.call("upgrade", TARGET)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_files(self.project, {**self.target, **self.preserved})
+        self.assert_files(self.backup(), {**self.original, **self.preserved})
+
+    def test_release_without_a_manifest_block_cannot_upgrade(self):
+        other = "2026.1114.195738"
+        other_files = {name: self.versioned_contents(name, other) for name in self.original}
+        self.write_manifest(self.manifest_rows(other, other_files))
+        status = self.info()
+        self.assertEqual((status["state"], status["available"]), ("unavailable", False), status)
+        self.assertIn("There is no supported automatic upgrade for this project.", status["message"])
+        result = self.call("upgrade", TARGET)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("The installed release is outside this upgrade path.", result.stderr)
+        self.assertEqual(self.upgrade_commands(), [])
+        self.assert_files(self.project, {**self.original, **self.preserved})
+
+    def test_manifest_compares_release_times_as_numbers(self):
+        rows = self.manifest_rows()
+        # As text, 2026.1124.195738 sorts before the target 2026.1124.80040, but its time is later.
+        for name, broken in (
+            ("later time", [f"2026.1124.195738\t{TARGET}", *rows[1:]]),
+            ("second block with another target", [*rows, "", f"2026.1114.195738\t2026.1201.184727", *rows[1:]]),
+            ("second block missing a row", [*rows, "", f"2026.1114.195738\t{TARGET}", *rows[1:-1]]),
+            ("same source twice", [*rows, "", *rows]),
+        ):
+            with self.subTest(manifest=name):
+                self.write_manifest(broken)
+                status = self.info()
+                self.assertEqual((status["state"], status["available"]), ("unavailable", False), status)
+        self.write_manifest()
+        self.assertTrue(self.info()["available"])
+
+    def test_selinux_relabel_option_is_not_a_layout_change(self):
+        config = self.compose_config()
+        config["services"]["api"]["volumes"] = [
+            {"type": "bind", "source": str(self.canonical / "data/traefik-acme"), "target": "/acme", "bind": {}},
+            {"type": "bind", "source": str(self.project / "Caddyfile"), "target": "/etc/caddy/Caddyfile"},
+        ]
+        self.config_file.write_text(json.dumps(config))
+        self.env["FAKE_STAGE_SELINUX"] = "1"
+        result = self.call("upgrade", TARGET)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_files(self.project, {**self.target, **self.preserved})
+
     def test_power_loss_while_the_new_release_starts_requires_recovery(self):
         self.env["FAKE_KILL_AT_UP"] = "1"
         result = self.call("upgrade", TARGET)

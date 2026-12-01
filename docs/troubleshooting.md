@@ -116,7 +116,7 @@ cp -p compose.ingress.yml compose.ingress.yml.local
 cp /usr/local/emhttp/plugins/fluxer/bundle/compose.ingress.yml compose.ingress.yml
 ```
 
-`compose.ingress.yml.local` keeps your changes for reference. Application keys and data stay unchanged. Use the [guided upgrade](installation.md#upgrade-the-fluxer-application) for the supported Fluxer release pair. Use the [manual update procedure](manual-deployment.md#storage-and-updates) for a custom deployment.
+`compose.ingress.yml.local` keeps your changes for reference. Application keys and data stay unchanged. Use the [guided upgrade](installation.md#upgrade-the-fluxer-application) for the supported Fluxer releases. Use the [manual update procedure](manual-deployment.md#storage-and-updates) for a custom deployment.
 
 ## Upgrade, restore, or backup problems
 

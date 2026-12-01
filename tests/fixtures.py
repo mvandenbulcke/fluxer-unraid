@@ -14,7 +14,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = "2026.1102.205049"
-TARGET = "2026.1114.195738"
+# Upstream drops leading zeros from the release time, so the target has a five-digit time.
+TARGET = "2026.1124.80040"
 COMPOSE_FILES = (
     "docker-compose.yml",
     "docker-compose.proxy.yml",
@@ -82,6 +83,10 @@ elif 'config' in args:
             config['services']['api']['image'] = os.environ['FAKE_STAGE_IMAGE']
         if '-f' in args and os.environ.get('FAKE_STAGE_LAYOUT_DRIFT') == '1':
             config['services']['api']['ports'] = [{'target': 8080, 'published': '8080'}]
+        if '-f' in args and os.environ.get('FAKE_STAGE_SELINUX') == '1':
+            # Fluxer 2026.1124 adds the SELinux relabel option :z to its bind mounts.
+            for volume in config['services']['api'].get('volumes', []):
+                volume.setdefault('bind', {})['selinux'] = 'z'
         if '-f' not in args and os.environ.get('FAKE_LIVE_CONFIG_DRIFT') == '1':
             config['services']['api']['ports'] = [{'target': 8080, 'published': '8080'}]
         print(json.dumps(config))
@@ -286,10 +291,11 @@ class UnraidUpgradeFixture:
             return (json.dumps({"release": version}) + "\n").encode()
         return f"# {name} {version if name in REPLACED_FILES else 'unchanged'}\n".encode()
 
-    def manifest_rows(self):
-        rows = [f"{SOURCE}\t{TARGET}"]
+    def manifest_rows(self, source=SOURCE, original=None):
+        original = self.original if original is None else original
+        rows = [f"{source}\t{TARGET}"]
         for name in MANAGED_FILES:
-            old, new = self.original[name], self.target[name]
+            old, new = original[name], self.target[name]
             rows.append(f"{name}\t{hashlib.sha256(old).hexdigest()}\t{hashlib.sha256(new).hexdigest()}")
         return rows
 

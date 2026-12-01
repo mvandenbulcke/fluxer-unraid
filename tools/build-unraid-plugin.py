@@ -193,37 +193,61 @@ def managed_ingress_digests(source: Path) -> set[str]:
     return digests
 
 
+RELEASE_PATTERN = re.compile(r"[0-9]{4}\.[0-9]{4}\.[0-9]{1,6}")
+
+
+def release_key(value: str) -> tuple[int, ...]:
+    """Fluxer drops leading zeros from the release time, so compare each part as a number."""
+    return tuple(map(int, value.split(".")))
+
+
 def check_upgrade_manifest(source: Path) -> None:
     manifest = source / "unraid-plugin/upgrade.tsv"
     if not manifest.exists() and not manifest.is_symlink():
         return
-    lines = source_file(source, "unraid-plugin/upgrade.tsv").read_text(encoding="utf-8").splitlines()
-    versions = lines[0].split("\t") if lines else []
-    if (
-        len(versions) != 2
-        or versions[0] >= versions[1]
-        or not all(re.fullmatch(r"[0-9]{4}\.[0-9]{4}\.[0-9]{6}", version) for version in versions)
-    ):
+    text = source_file(source, "unraid-plugin/upgrade.tsv").read_text(encoding="utf-8")
+    # One block for each supported source release, separated by blank lines.
+    blocks: list[list[str]] = [[]]
+    for line in text.splitlines():
+        if line:
+            blocks[-1].append(line)
+        elif blocks[-1]:
+            blocks.append([])
+    blocks = [block for block in blocks if block]
+    if not blocks:
         fail("The upgrade manifest must name a source release and a newer target release.")
     upstream = json.loads(source_file(source, "UPSTREAM.json").read_text(encoding="utf-8"))
-    if not isinstance(upstream, dict) or upstream.get("release") != versions[1]:
-        fail("The upgrade target must match the bundled Fluxer release.")
-    seen = set()
-    for line in lines[1:]:
-        fields = line.split("\t")
-        if len(fields) != 3:
-            fail("Each upgrade file must have a path and two SHA256 checksums.")
-        name, installed, bundled = fields
-        if name not in UPGRADE_FILES or name in seen:
-            fail(f"Unexpected or duplicate upgrade file: {name}")
-        if not re.fullmatch(r"[0-9a-f]{64}", installed) or bundled != sha256(source_file(source, name)):
-            fail(f"Invalid upgrade checksum: {name}")
-        # Start replaces the source release's ingress file before an upgrade, so it must know that file.
-        if name == "compose.ingress.yml" and installed != bundled and installed not in managed_ingress_digests(source):
-            fail(f"Add the source compose.ingress.yml digest to {MANAGED_INGRESS_LIST}.")
-        seen.add(name)
-    if seen != UPGRADE_FILES:
-        fail("The upgrade manifest must cover all deployment files.")
+    managed = managed_ingress_digests(source)
+    sources = set()
+    for lines in blocks:
+        versions = lines[0].split("\t")
+        if (
+            len(versions) != 2
+            or not all(RELEASE_PATTERN.fullmatch(version) for version in versions)
+            or release_key(versions[0]) >= release_key(versions[1])
+        ):
+            fail("The upgrade manifest must name a source release and a newer target release.")
+        if not isinstance(upstream, dict) or upstream.get("release") != versions[1]:
+            fail("The upgrade target must match the bundled Fluxer release.")
+        if versions[0] in sources:
+            fail(f"The upgrade manifest lists source release {versions[0]} twice.")
+        sources.add(versions[0])
+        seen = set()
+        for line in lines[1:]:
+            fields = line.split("\t")
+            if len(fields) != 3:
+                fail("Each upgrade file must have a path and two SHA256 checksums.")
+            name, installed, bundled = fields
+            if name not in UPGRADE_FILES or name in seen:
+                fail(f"Unexpected or duplicate upgrade file: {name}")
+            if not re.fullmatch(r"[0-9a-f]{64}", installed) or bundled != sha256(source_file(source, name)):
+                fail(f"Invalid upgrade checksum: {name}")
+            # Start replaces the source release's ingress file before an upgrade, so it must know that file.
+            if name == "compose.ingress.yml" and installed != bundled and installed not in managed:
+                fail(f"Add the source compose.ingress.yml digest to {MANAGED_INGRESS_LIST}.")
+            seen.add(name)
+        if seen != UPGRADE_FILES:
+            fail("The upgrade manifest must cover all deployment files.")
 
 
 def version_key(value: str) -> tuple[int, ...]:
