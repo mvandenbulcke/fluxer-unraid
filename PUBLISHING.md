@@ -36,7 +36,7 @@ The builder packages every file in `unraid-plugin/` with a known file type, so n
 }
 ```
 
-The tag in `image` must equal `release`. The controller refuses a file with another layout, and Settings then asks to reinstall the plugin. Setup, the move, and **Upgrade Fluxer** write `release`, `image`, and `cloudflared` to the `.env` of the single container. `source_commit` and `checked_on` record the review for maintainers.
+The tag in `image` must equal `release`. The controller refuses a file with another layout, and Settings then asks to reinstall the plugin. Setup, the move, and **Upgrade Fluxer** write `release`, `image`, and `cloudflared` to the `.env` of the single container. **Start Fluxer** writes `cloudflared` when it differs. `source_commit` and `checked_on` record the review for maintainers.
 
 ## Bump the single container release
 
@@ -63,7 +63,7 @@ The single container and the classic layout pin cloudflared separately:
 - For the single container, set `cloudflared` in `release.json`. Get the index digest with `docker buildx imagetools inspect cloudflare/cloudflared:2026.10.3`, using the new tag.
 - For classic installs, change `compose.ingress.yml` as in [Update the proxy images](#update-the-proxy-images).
 
-New setups and moves use the new cloudflared image at once. An existing single container gets it only with **Upgrade Fluxer**, and Settings offers that only for a newer Fluxer release. Bump cloudflared together with a Fluxer release when existing installs need it.
+New setups and moves use the new cloudflared image at once. Existing single container installs get it at their next **Start Fluxer**, automatic start, or **Upgrade Fluxer**. Start sets `CLOUDFLARED_IMAGE` in `.env` and logs one line, and Docker Compose then creates `fluxer-cloudflared` again. A cloudflared bump does not need a new Fluxer release.
 
 ## Prepare a Fluxer upgrade
 

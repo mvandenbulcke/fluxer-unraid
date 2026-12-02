@@ -295,9 +295,7 @@ class ContainerAutomaticUpgradeTests(ContainerFixture, unittest.TestCase):
     def setUp(self):
         super().setUp()
         # Fluxer runs an earlier release, as after a plugin update.
-        self.setup_instance()
-        self.write_compose_env()
-        self.success("start")
+        self.start_with_an_earlier_plugin()
         self.clear_docker_log()
 
     def auto_info(self):

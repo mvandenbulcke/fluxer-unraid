@@ -329,7 +329,8 @@ class SetupTests(ContainerTestCase):
         self.assertEqual((token.read_bytes(), mode(token)), (b"", 0o600))
         self.assertEqual((self.container / "compose.yaml").read_bytes(), (BUNDLE / "compose.yaml").read_bytes())
         self.assertEqual((self.container / ".env").read_text(), (
-            "# Managed by the Fluxer plugin for Unraid. Settings > Fluxer, Start and upgrades replace this file.\n"
+            "# Managed by the Fluxer plugin for Unraid. Setup, the move and upgrades write this file.\n"
+            "# Start sets CLOUDFLARED_IMAGE to the bundled image. Change only FLUXER_NAS_IP and FLUXER_DATA_FOLDER.\n"
             f"FLUXER_RELEASE={BUNDLED}\nFLUXER_IMAGE={BUNDLED_IMAGE}\nCLOUDFLARED_IMAGE={BUNDLED_CLOUDFLARED}\n"
             f"FLUXER_DATA_FOLDER={self.data}\nFLUXER_NAS_IP={NAS_IP}\n"))
         self.assertEqual((self.container / "fluxer.env").read_text(), FLUXER_ENV)
@@ -593,6 +594,27 @@ class CheckStartStopTests(ContainerTestCase):
         self.assertIn("Replaced compose.yaml with the bundled copy.", result.stdout)
         self.assertTrue((self.container / "compose.yaml.replaced").exists())
         self.assertEqual(record.read_text(), hashlib.sha256(bundled.read_bytes()).hexdigest() + "\n")
+
+    def test_start_updates_the_cloudflared_image_of_an_existing_install(self):
+        self.start_with_an_earlier_plugin()
+        env = self.container / ".env"
+        before = env.read_text()
+        self.assertIn(f"CLOUDFLARED_IMAGE={OLD_CLOUDFLARED}\n", before)
+        self.assertEqual(self.container_state("fluxer-cloudflared")["image"], OLD_CLOUDFLARED)
+        self.clear_docker_log()
+        result = self.success("start")
+        self.assertEqual(len(re.findall(rf"^{DATED} Start: Updated cloudflared to "
+                                        rf"{re.escape(BUNDLED_CLOUDFLARED.split('@')[0])}.\n", result.stdout, re.MULTILINE)), 1)
+        after = before.replace(f"CLOUDFLARED_IMAGE={OLD_CLOUDFLARED}\n", f"CLOUDFLARED_IMAGE={BUNDLED_CLOUDFLARED}\n")
+        self.assertEqual(env.read_text(), after, "Start changes only the cloudflared image and keeps the release")
+        self.assertEqual(mode(env), 0o600)
+        self.assertEqual(self.container_state("fluxer-cloudflared")["image"], BUNDLED_CLOUDFLARED)
+        self.assertEqual(self.container_state("fluxer")["image"], OLD_IMAGE)
+        self.assertEqual([event["image"] for event in self.events("image_rm")], [OLD_CLOUDFLARED])
+        self.assertEqual(self.info()["release"]["installed"], OLD_RELEASE)
+        result = self.success("start")
+        self.assertNotIn("Updated cloudflared", result.stdout)
+        self.assertEqual(env.read_text(), after)
 
     def test_new_tunnel_token_recreates_only_an_existing_cloudflared(self):
         self.setup_instance()
@@ -918,9 +940,7 @@ class InfoTests(ContainerTestCase):
 class UpgradeTests(ContainerTestCase):
     def setUp(self):
         super().setUp()
-        self.setup_instance()
-        self.write_compose_env()
-        self.success("start")
+        self.start_with_an_earlier_plugin()
         self.clear_docker_log()
 
     def upgrade(self, *args, ok=True):
@@ -938,6 +958,10 @@ class UpgradeTests(ContainerTestCase):
         result = self.upgrade()
         self.assertRegex(result.stdout, rf"^{DATED} Upgrade: Started.\n")
         self.assertRegex(result.stdout, rf"\n{DATED} Upgrade: Completed. Fluxer upgraded to {BUNDLED}.\n$")
+        self.assertRegex(result.stdout, rf"\n{DATED} Upgrade: Updated cloudflared to "
+                                        rf"{re.escape(BUNDLED_CLOUDFLARED.split('@')[0])}.\n")
+        self.assertEqual(self.env_value("CLOUDFLARED_IMAGE"), BUNDLED_CLOUDFLARED)
+        self.assertEqual(self.container_state("fluxer-cloudflared")["image"], BUNDLED_CLOUDFLARED)
         self.assertEqual([event["image"] for event in self.events("pull")], [BUNDLED_IMAGE, BUNDLED_CLOUDFLARED])
         self.assertEqual(self.env_value("FLUXER_RELEASE"), BUNDLED)
         self.assertEqual(self.env_value("FLUXER_IMAGE"), BUNDLED_IMAGE)

@@ -329,13 +329,15 @@ container_env_set() {
   return 0
 }
 
-# Writes the Compose values file .env. It holds no secrets.
+# Writes the Compose values file .env. It holds no secrets. Upgrades keep FLUXER_DATA_FOLDER and FLUXER_NAS_IP,
+# and Start changes only CLOUDFLARED_IMAGE, with container_update_cloudflared.
 # Usage: container_write_compose_env FILE RELEASE IMAGE CLOUDFLARED DATA_FOLDER NAS_IP
 container_write_compose_env() {
   local file=$1 temporary
   temporary=$(mktemp "$(dirname -- "$file")/.compose-env-XXXXXX") || return 1
   if ! printf '%s\n' \
-    '# Managed by the Fluxer plugin for Unraid. Settings > Fluxer, Start and upgrades replace this file.' \
+    '# Managed by the Fluxer plugin for Unraid. Setup, the move and upgrades write this file.' \
+    '# Start sets CLOUDFLARED_IMAGE to the bundled image. Change only FLUXER_NAS_IP and FLUXER_DATA_FOLDER.' \
     "FLUXER_RELEASE=$2" "FLUXER_IMAGE=$3" "CLOUDFLARED_IMAGE=$4" "FLUXER_DATA_FOLDER=$5" "FLUXER_NAS_IP=$6" > "$temporary" ||
     ! chmod 600 -- "$temporary" || ! mv -f -- "$temporary" "$file"; then
     rm -f -- "$temporary"
@@ -851,6 +853,22 @@ container_install_compose() {
   return 0
 }
 
+# Sets CLOUDFLARED_IMAGE in the entered .env to the image in release.json, so that a plugin update that pins
+# another cloudflared reaches existing installs at their next Start. Sets container_old_cloudflared to the
+# image that it replaced, or to nothing.
+container_update_cloudflared() {
+  local current
+  container_old_cloudflared=''
+  container_read_bundle || fail 'The bundled release file is missing or invalid. Reinstall the Fluxer plugin.'
+  current=$(env_value CLOUDFLARED_IMAGE .env) || current=''
+  [[ "$current" != "$bundled_cloudflared" ]] || return 0
+  check_container_dir_entered
+  container_env_set .env CLOUDFLARED_IMAGE "$bundled_cloudflared" || fail 'Cannot save the new cloudflared image in .env.'
+  container_log "$container_log_label" "Updated cloudflared to ${bundled_cloudflared%%@*}."
+  container_old_cloudflared=$current
+  return 0
+}
+
 # Checks that Compose mounts the data folder at /var/lib/fluxer, inside the entered Fluxer folder.
 container_check_config() {
   local config
@@ -940,6 +958,7 @@ container_start() {
   container_require_layout
   container_check
   container_install_compose
+  container_update_cloudflared
   container_check_config
   if container_folder_empty "$container_data"; then
     # Fluxer runs as 65532:65532 and needs to own its empty data folder.
@@ -967,6 +986,8 @@ container_start() {
     fi
     rm -f -- .unraid/tunnel-token-changed
   fi
+  # Compose made cloudflared again with the new image. Docker keeps an image that a container still uses.
+  if [[ -n "$container_old_cloudflared" ]]; then docker image rm -- "$container_old_cloudflared" >/dev/null 2>&1 || true; fi
   action_step='Fluxer did not start'
   container_mark .unraid/autostart || fail 'Cannot save the automatic start setting.'
   action_message='Fluxer start completed. Fluxer can need up to 5 minutes to become healthy.'
@@ -1311,8 +1332,9 @@ container_release_upgrade() {
   if [[ -n "$previous_image" && "$previous_image" != "$bundled_image" ]]; then
     docker image rm -- "$previous_image" >/dev/null 2>&1 || true
   fi
-  if [[ -n "$previous_cloudflared" && "$previous_cloudflared" != "$bundled_cloudflared" ]]; then
-    docker image rm -- "$previous_cloudflared" >/dev/null 2>&1 || true
+  if [[ "$previous_cloudflared" != "$bundled_cloudflared" ]]; then
+    container_log "$operation_label" "Updated cloudflared to ${bundled_cloudflared%%@*}."
+    if [[ -n "$previous_cloudflared" ]]; then docker image rm -- "$previous_cloudflared" >/dev/null 2>&1 || true; fi
   fi
   operation_message="Fluxer upgraded to $target."
 }

@@ -1148,6 +1148,15 @@ class ContainerFixture:
             self.success("start")
         return data
 
+    def start_with_an_earlier_plugin(self):
+        """Set up and start Fluxer with a plugin that bundled OLD_RELEASE and OLD_CLOUDFLARED, then update the
+        plugin to the bundled release without a Start since."""
+        release = self.plugin / "container/release.json"
+        bundled = release.read_bytes()
+        release.write_text(json.dumps({"release": OLD_RELEASE, "image": OLD_IMAGE, "cloudflared": OLD_CLOUDFLARED}))
+        self.setup_instance(start=True)
+        release.write_bytes(bundled)
+
     def write_compose_env(self, release=OLD_RELEASE, image=OLD_IMAGE, cloudflared=OLD_CLOUDFLARED):
         """Make the instance run an earlier release, as after a plugin update."""
         env = self.container / ".env"
