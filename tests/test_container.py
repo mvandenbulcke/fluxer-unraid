@@ -154,15 +154,12 @@ class LayoutTests(ContainerTestCase):
         self.failure("upgrade", "2026.1124.80040", message="Fluxer runs in the single container.")
         self.failure("restore", "backup-abcdef", message="Fluxer runs in the single container.")
 
-    def test_prepare_is_gone_and_the_move_waits_for_its_builder(self):
+    def test_prepare_is_gone_and_the_move_actions_check_their_arguments(self):
         result = self.failure("prepare", DOMAIN, "admin@example.com", NAS_IP)
         self.assertIn("Use setup, check, start", result.stderr)
         self.assertNotIn("prepare", result.stderr)
         self.classic_project()
-        self.failure("move_check", str(self.data), message="The move is not available yet.")
-        for args in (("move", str(self.data), REQUEST_ID), ("move_finish", REQUEST_ID), ("move_undo",)):
-            with self.subTest(action=args[0]):
-                self.failure(*args, message="The move is not available yet.")
+        # test_move.py covers the move itself.
         self.failure("move", str(self.data), "not-a-request", message="needs one selection and an optional request ID")
         self.failure("move_undo", "NOT", message="takes only an optional request ID")
 

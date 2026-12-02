@@ -28,6 +28,17 @@ Scenario keys (all optional):
   logs                     {container name: text} for docker logs
   setup_token              the output of fluxerd setup-token
   foreign                  [{name, project, working_dir}] containers of another project
+
+Scenario keys of the classic project and the move (MoveFixture sets up the classic project):
+  classic_up_fail          "infra" (up with service names), "all" (up without names) or true: compose up exits 1
+  classic_stop_fail        compose stop in the classic project exits 1
+  classic_still_running    compose stop in the classic project leaves the containers running
+  catalog_fail             fluxerd print-env --catalog exits 1
+  catalog_drop             [name, ...] that print-env --catalog leaves out
+  check_config_invalid     fluxerd check-config reports an invalid configuration
+  import_fail              fluxerd import exits 1 after it printed secret values on stderr
+  import_output            the text that fluxerd import prints on stdout in place of the archive path
+  kill_at                  "import": fluxerd import writes its archive, then kills the controller (FAKE_KILL_PID)
 """
 
 import contextlib
@@ -39,6 +50,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -89,6 +101,27 @@ import json, os, sys
 with open(os.environ["FAKE_NOTIFY_LOG"], "a") as log:
     log.write(json.dumps(sys.argv[1:]) + "\\n")
 '''
+
+# The classic project that the move starts from.
+CLASSIC_RELEASE = "2026.1124.80040"
+CLASSIC_PROJECT = "fluxer"
+CLASSIC_SERVICES = ("postgres", "valkey", "nats", "meilisearch", "seaweedfs", "livekit", "api", "unfurl", "edge",
+                    "traefik", "cloudflared")
+CLASSIC_INFRA = ("postgres", "valkey", "nats", "seaweedfs")
+CLASSIC_COMPOSE_FILES = ("docker-compose.yml", "docker-compose.proxy.yml", "compose.unraid.yml", "compose.ingress.yml",
+                         "compose.voice-direct.yml")
+CLASSIC_VOLUMES = ("edge-data", "edge-config", "postgres-data", "valkey-data", "nats-data", "meilisearch-data",
+                   "seaweedfs-data", "media-proxy-tmp")
+
+# Fake secrets of the classic project. Tests check that they never reach the log, JSON or status output.
+CLASSIC_TUNNEL_TOKEN = "private-test-classic-tunnel-token"
+CLASSIC_DNS_TOKEN = "private-test-classic-dns-token"
+CLASSIC_POSTGRES_PASSWORD = "private-test-classic-postgres-password"
+CLASSIC_SUDO_SECRET = "private-test-classic-sudo-mode-secret"
+CLASSIC_SETUP_TOKEN = "private-test-classic-setup-token"
+CLASSIC_COOKIE = "private-test-classic-erlang-cookie"
+CLASSIC_SECRETS = (CLASSIC_TUNNEL_TOKEN, CLASSIC_DNS_TOKEN, CLASSIC_POSTGRES_PASSWORD, CLASSIC_SUDO_SECRET,
+                   CLASSIC_SETUP_TOKEN, CLASSIC_COOKIE)
 
 BACKUP_PATTERN = re.compile(r"^fluxer-[a-z0-9.-]+-([0-9]{8})-([0-9]{6})(-([0-9]+))?\.tar\.zst$")
 
@@ -147,6 +180,7 @@ class FakeDocker:
         self.cwd = cwd
         self.scenario = state["scenario"]
         self.stdin = None
+        self.kill_controller = False
 
     # Output helpers ---------------------------------------------------------------------------
 
@@ -157,6 +191,10 @@ class FakeDocker:
         sys.stderr.write(text if text.endswith("\n") else text + "\n")
 
     def event(self, kind, **details):
+        classic = [container for container in self.state["containers"].values()
+                   if container.get("project") == CLASSIC_PROJECT]
+        if classic:
+            details["classic_running"] = sum(container["status"] == "running" for container in classic)
         self.state["events"].append({"kind": kind, **details})
 
     def read_stdin(self):
@@ -496,9 +534,108 @@ class FakeDocker:
             return self.classic_compose(project_dir, files, args[index], args[index + 1:])
         return self.container_compose(project_dir, files, args[index], args[index + 1:])
 
+    # The classic project ------------------------------------------------------------------------
+
+    def classic_containers(self, project_dir):
+        return [container for container in self.state["containers"].values()
+                if container.get("project") == CLASSIC_PROJECT and container.get("working_dir") == str(project_dir)]
+
+    def classic_noise(self, project_dir):
+        """Print the secret values of the classic project on stderr, as a careless diagnostic could."""
+        if not self.scenario.get("noise", True):
+            return
+        for key, value in read_env(project_dir / ".env").items():
+            if any(word in key for word in ("PASSWORD", "SECRET", "TOKEN", "COOKIE")):
+                self.err(f"diagnostic: {key}={value}")
+        for path in sorted((project_dir / "secrets").glob("*")):
+            if path.is_file():
+                self.err(f"diagnostic: {path.name} {path.read_text().strip()}")
+
+    @staticmethod
+    def service_names(args, options_with_values=("--timeout", "-t", "--wait-timeout", "--format", "--status")):
+        names, index = [], 0
+        while index < len(args):
+            if args[index] in options_with_values:
+                index += 2
+                continue
+            if not args[index].startswith("-"):
+                names.append(args[index])
+            index += 1
+        return names
+
     def classic_compose(self, project_dir, files, command, args):
-        """The classic project. Tests of the move fill this in."""
-        return 92
+        """The classic project in its own folder, with the services of the old layout."""
+        containers = self.classic_containers(project_dir)
+        by_service = {container["service"]: container for container in containers}
+        if command == "ps":
+            show_all = "--all" in args or "-a" in args or "-aq" in args
+            quiet = "-q" in args or "-aq" in args
+            status = args[args.index("--status") + 1] if "--status" in args else None
+            template = args[args.index("--format") + 1] if "--format" in args else None
+            wanted = self.service_names([argument for argument in args if argument != "-aq"])
+            for container in containers:
+                if wanted and container["service"] not in wanted:
+                    continue
+                if (not show_all or status) and container["status"] != (status or "running"):
+                    continue
+                if "--services" in args:
+                    self.out(container["service"])
+                elif quiet:
+                    self.out(container["id"][:12])
+                elif template:
+                    self.out(self.render(template, container))
+            return 0
+        if command == "stop":
+            self.classic_noise(project_dir)
+            wanted = self.service_names(args)
+            self.event("classic_stop", services=wanted, args=args)
+            if self.scenario.get("classic_stop_fail"):
+                self.err("Error response from daemon: cannot stop container fluxer-postgres-1")
+                return 1
+            if self.scenario.get("classic_still_running"):
+                return 0
+            for container in containers:
+                if not wanted or container["service"] in wanted:
+                    container["status"] = "exited"
+            return 0
+        if command == "up":
+            self.classic_noise(project_dir)
+            wanted = self.service_names(args)
+            self.event("classic_up", services=wanted, args=args)
+            failure = self.scenario.get("classic_up_fail")
+            if failure is True or (failure == "infra" and wanted) or (failure == "all" and not wanted):
+                self.err("dependency failed to start: container fluxer-postgres-1 is unhealthy")
+                return 1
+            for service in wanted or CLASSIC_SERVICES:
+                container = by_service.get(service)
+                if container is None:
+                    container = self.classic_container(project_dir, service)
+                    self.state["containers"][container["name"]] = container
+                container.update(status="running", health="healthy", started_at=now_iso())
+            return 0
+        if command == "down":
+            self.classic_noise(project_dir)
+            volumes = "-v" in args or "--volumes" in args
+            self.event("classic_down", volumes=volumes, args=args)
+            for container in containers:
+                del self.state["containers"][container["name"]]
+            if volumes:
+                for name in [name for name, volume in self.state["volumes"].items()
+                             if volume.get("labels", {}).get("com.docker.compose.project") == CLASSIC_PROJECT]:
+                    del self.state["volumes"][name]
+            return 0
+        return 93
+
+    def classic_container(self, project_dir, service, env=None):
+        image = {"postgres": "postgres:16-alpine", "valkey": "valkey/valkey:8", "nats": "nats:2"}.get(
+            service, f"ghcr.io/fluxerapp/fluxer-{service}:{CLASSIC_RELEASE}")
+        return {
+            "id": self.new_id(), "name": f"{CLASSIC_PROJECT}-{service}-1", "project": CLASSIC_PROJECT,
+            "service": service, "working_dir": str(project_dir),
+            "config_files": ",".join(str(project_dir / name) for name in CLASSIC_COMPOSE_FILES),
+            "image": image, "status": "running", "exit_code": 0, "health": "healthy", "started_at": now_iso(),
+            "env": env or [],
+        }
 
     def container_env(self, project_dir):
         values = read_env(project_dir / ".env")
@@ -653,13 +790,75 @@ class FakeDocker:
             return 0
         if command == ["check-config"]:
             self.event("run_check_config", files=files)
+            self.noise(project_dir)
+            if self.scenario.get("check_config_invalid"):
+                self.out("FLUXER_EMAIL_SMTP_PORT: not a number\nconfiguration has 1 error")
+                return 1
             self.out(f"configuration is valid: 12 services, data in /var/lib/fluxer")
             return 0
         return self.compose_run_other(project_dir, files, values, command)
 
+    def catalog(self):
+        """The settings that the fake fluxerd knows: the classic ones and the new ones."""
+        names = set(CATALOG_EXTRA)
+        for line in (ROOT / ".env.example").read_text().splitlines():
+            match = re.match(r"^(?:# )?(FLUXER_[A-Z0-9_]+)=", line)
+            if match:
+                names.add(match.group(1))
+        return sorted(names - set(self.scenario.get("catalog_drop", [])))
+
     def compose_run_other(self, project_dir, files, values, command):
-        """Other fluxerd commands, such as import and print-env. Tests of the move fill this in."""
+        """fluxerd import and print-env."""
+        if command == ["print-env", "--catalog"]:
+            self.event("run_catalog", files=files)
+            if self.scenario.get("catalog_fail"):
+                self.err("print-env: unknown flag --catalog")
+                return 1
+            for name in self.catalog():
+                self.out(f"{name}=")
+            return 0
+        if command == ["import", "-"]:
+            return self.fluxerd_import(project_dir, files, values)
         return 92
+
+    def fluxerd_import(self, project_dir, files, values):
+        data = self.read_stdin()
+        details = {"files": files, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+        try:
+            records = json.loads(data)
+            details["containers"] = sorted(record["Name"].lstrip("/") for record in records)
+            env = [item for record in records for item in record["Config"]["Env"]]
+            details["env_keys"] = sorted({item.split("=", 1)[0] for item in env})
+        except (ValueError, KeyError, TypeError):
+            env = []
+            details["containers"] = None
+        classic = {container["service"]: container for container in self.state["containers"].values()
+                   if container.get("project") == CLASSIC_PROJECT}
+        details["infra_running"] = sorted(service for service in CLASSIC_INFRA
+                                          if classic.get(service, {}).get("status") == "running")
+        self.event("run_import", **details)
+        # The import prints progress on stderr. A careless line shows a secret from the old settings.
+        for item in env:
+            if item.startswith("FLUXER_SUDO_MODE_SECRET="):
+                self.err("import: keeping " + item)
+        if "compose.move.yaml" not in files or len(details["infra_running"]) != len(CLASSIC_INFRA):
+            self.err("import: cannot reach postgres:5432 on the old network")
+            return 1
+        if self.scenario.get("import_fail"):
+            self.err("import: copying the uploads failed")
+            return 1
+        domain = read_env(project_dir / "fluxer.env").get("FLUXER_DOMAIN", DOMAIN)
+        name = f"fluxer-{domain}-20261202-083000.tar.zst"
+        folder = Path(values["FLUXER_DATA_FOLDER"]) / "backups"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_bytes(b"fake import archive")
+        self.err("import: copied 12 tables, 3 streams and 42 files")
+        if self.scenario.get("kill_at") == "import":
+            self.kill_controller = True
+            return 1
+        self.out("import: done")
+        self.out(self.scenario.get("import_output", f"/var/lib/fluxer/backups/{name}"))
+        return 0
 
 
 def fake_docker_main(args):
@@ -667,15 +866,28 @@ def fake_docker_main(args):
     stdin = None
     with open(os.environ["FAKE_DOCKER_LOG"], "a") as log:
         log.write(json.dumps({"args": args, "cwd": cwd}) + "\n")
+    # docker inspect feeds fluxerd import through a pipe and needs the state lock to do so.
+    piped = sys.stdin.buffer.read() if args[-2:] == ["import", "-"] else None
     with locked_state(Path(os.environ["FAKE_DOCKER_STATE"])) as state:
         docker = FakeDocker(state, args, cwd)
+        docker.stdin = piped
         code = docker.run()
         stdin = docker.stdin
     if stdin is not None:
         with open(os.environ["FAKE_DOCKER_LOG"], "a") as log:
             log.write(json.dumps({"stdin_bytes": len(stdin)}) + "\n")
     sys.stdout.flush()
+    if docker.kill_controller:
+        # Like a power loss during the step. Close the inherited lock so that the next call can run.
+        os.closerange(3, 256)
+        os.kill(int(os.environ["FAKE_KILL_PID"]), signal.SIGKILL)
     sys.exit(code)
+
+
+# Settings that the fake fluxerd knows beyond the classic .env.example, for the move tests.
+CATALOG_EXTRA = ("FLUXER_EDGE_MODE", "FLUXER_BACKUP_SCHEDULE", "FLUXER_BACKUP_KEEP", "FLUXER_BACKUP_HOUR",
+                 "FLUXER_UPGRADE_COMMAND", "FLUXER_INSTALL_METHOD", "FLUXER_INSTANCE_MOTTO", "FLUXER_GREETING",
+                 "FLUXER_LITERAL_PRICE")
 
 
 def write_executable(path, contents):
@@ -889,3 +1101,191 @@ class ContainerFixture:
         if self.docker_log.exists():
             self.docker_log.unlink()
         self.update_docker(lambda state: state.update(events=[]))
+
+
+# Reports FAKE_FREE_KIB of free space, or FAKE_LOW_KIB for paths that contain FAKE_LOW_PATH.
+MOVE_DF_SHIM = '''#!/bin/sh
+for path; do :; done
+kib=$FAKE_FREE_KIB
+if [ -n "$FAKE_LOW_PATH" ]; then
+  case "$path" in *"$FAKE_LOW_PATH"*) kib=$FAKE_LOW_KIB ;; esac
+fi
+printf '%s\\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on'
+printf 'test 999999999 1 %s 1%% /\\n' "$kib"
+'''
+
+CLASSIC_ENV = """FLUXER_SETTINGS_LOADED='true'
+FLUXER_DOMAIN='{domain}'
+FLUXER_SETUP_TOKEN='{setup_token}'
+FLUXER_S3_ACCESS_KEY='fluxer'
+LIVEKIT_API_KEY='fluxer'
+POSTGRES_PASSWORD='{postgres}'
+FLUXER_SUDO_MODE_SECRET='{sudo}'
+FLUXER_ERLANG_COOKIE='{cookie}'
+FLUXER_VAPID_PUBLIC_KEY='public-vapid-key-value'
+COMPOSE_FILE={compose_files}
+FLUXER_DATA_DIR='{data}'
+FLUXER_ACME_EMAIL='admin@example.com'
+FLUXER_NAS_IP='{nas}'
+FLUXER_LIVEKIT_USE_EXTERNAL_IP=true
+FLUXER_LIVEKIT_TURN_SERVERS='[]'
+TRAEFIK_NETWORK=fluxer-proxy
+FLUXER_TUNNEL_SUBNET=172.30.90.0/24
+FLUXER_EMAIL_ENABLED=true
+FLUXER_EMAIL_PROVIDER=
+FLUXER_EMAIL_SMTP_HOST=smtp.example.com
+FLUXER_EMAIL_SMTP_PASSWORD='{smtp}'
+FLUXER_EMAIL_FROM_NAME='Chat at Example'
+FLUXER_LIVEKIT_NODE_IP=203.0.113.1
+FLUXER_LITERAL_PRICE='costs $5'
+FLUXER_GREETING="Hello $USER"
+FLUXER_INSTANCE_MOTTO="It's ours"
+FLUXER_RETIRED_SETTING=yes
+MY_OWN_KEY=mine
+FLUXER_POSTGRES_SHARED_BUFFERS=1GB
+FLUXER_API_MEMORY_LIMIT=4gb
+FLUXER_EDGE_IMAGE=caddy:2
+FLUXER_LOG_MAX_SIZE=20m
+"""
+# The settings of CLASSIC_ENV that the move check lists, in the order of .env.
+CHECK_COPIED = ["FLUXER_EMAIL_ENABLED", "FLUXER_EMAIL_SMTP_HOST", "FLUXER_EMAIL_SMTP_PASSWORD", "FLUXER_EMAIL_FROM_NAME",
+                "FLUXER_LIVEKIT_NODE_IP", "FLUXER_LITERAL_PRICE", "FLUXER_RETIRED_SETTING"]
+CHECK_LEFT_OUT = ["FLUXER_GREETING", "FLUXER_INSTANCE_MOTTO", "MY_OWN_KEY"]
+# The fake fluxerd does not know FLUXER_RETIRED_SETTING, so the move leaves it out.
+MOVE_COPIED = [name for name in CHECK_COPIED if name != "FLUXER_RETIRED_SETTING"]
+MOVE_LEFT_OUT = CHECK_LEFT_OUT + ["FLUXER_RETIRED_SETTING"]
+
+
+class MoveFixture(ContainerFixture):
+    """A classic project on the last release of the old layout, with its running containers, next to an
+    empty place for the single container."""
+
+    def setUp(self):
+        super().setUp()
+        write_executable(self.fakebin / "df", MOVE_DF_SHIM)
+        self.env.update(FAKE_FREE_KIB=str(512 * 1024 * 1024), FAKE_LOW_PATH="", FAKE_LOW_KIB="0")
+        self.upgrades = self.project.with_name("fluxer-upgrades")
+        bundle = self.plugin / "bundle"
+        bundle.mkdir()
+        shutil.copy2(ROOT / ".env.example", bundle / ".env.example")
+        shutil.copy2(ROOT / "UPSTREAM.json", bundle / "UPSTREAM.json")
+
+    def assert_no_secrets(self, text):
+        super().assert_no_secrets(text)
+        for secret in CLASSIC_SECRETS:
+            self.assertNotIn(secret, text)
+
+    def classic_setup(self, release=CLASSIC_RELEASE, running=True, autostart=True, env=None):
+        project = self.project
+        project.mkdir(parents=True, mode=0o700)
+        for name in (*CLASSIC_COMPOSE_FILES, "Caddyfile", ".env.example", "start.sh"):
+            shutil.copy2(ROOT / name, project / name)
+            (project / name).chmod(0o644)
+        (project / "UPSTREAM.json").write_text(json.dumps({"release": release}) + "\n")
+        data = project / "data"
+        for volume in CLASSIC_VOLUMES:
+            (data / volume).mkdir(parents=True, mode=0o755)
+        files = {
+            "postgres-data/PG_VERSION": "16\n", "postgres-data/global/pg_control": "control\n",
+            "valkey-data/dump.rdb": "valkey\n", "nats-data/jetstream/stream": "nats\n",
+            "seaweedfs-data/volume.dat": "uploads " * 100, "traefik-acme/acme.json": "{}\n",
+            "edge-data/caddy/pki/authorities/local/root.crt": "root certificate\n",
+            "edge-data/caddy/certificates/acme-v02/chat.example.com/chat.example.com.crt": "certificate\n",
+            "edge-data/caddy/acme/acme-v02/users/default/default.json": "{}\n",
+            "edge-data/caddy/locks/storage.lock": "lock\n",
+        }
+        for name, text in files.items():
+            path = data / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        (data / "traefik-acme").chmod(0o700)
+        secrets = project / "secrets"
+        secrets.mkdir(mode=0o700)
+        for name, value in (("cloudflare-dns-token", CLASSIC_DNS_TOKEN), ("cloudflare-tunnel-token", CLASSIC_TUNNEL_TOKEN)):
+            (secrets / name).write_text(value + "\n")
+            (secrets / name).chmod(0o600)
+        text = env if env is not None else CLASSIC_ENV.format(
+            domain=DOMAIN, setup_token=CLASSIC_SETUP_TOKEN, postgres=CLASSIC_POSTGRES_PASSWORD, sudo=CLASSIC_SUDO_SECRET,
+            cookie=CLASSIC_COOKIE, compose_files=":".join(CLASSIC_COMPOSE_FILES), data=data, nas=NAS_IP,
+            smtp=SMTP_PASSWORD)
+        (project / ".env").write_text(text)
+        (project / ".env").chmod(0o600)
+        if autostart:
+            self.touch_private(project / ".unraid-autostart")
+        self.upgrades.mkdir(mode=0o700)
+
+        def add(state):
+            for key, default in (("containers", {}), ("images", []), ("volumes", {}), ("scenario", {}),
+                                 ("events", []), ("next_id", 1)):
+                state.setdefault(key, default)
+            docker = FakeDocker(state, [], str(project))
+            env_lines = [f"FLUXER_DOMAIN={DOMAIN}", f"FLUXER_SUDO_MODE_SECRET={CLASSIC_SUDO_SECRET}",
+                         f"POSTGRES_PASSWORD={CLASSIC_POSTGRES_PASSWORD}", f"FLUXER_ERLANG_COOKIE={CLASSIC_COOKIE}"]
+            for service in CLASSIC_SERVICES:
+                container = docker.classic_container(project, service, env_lines if service in ("api", "unfurl") else None)
+                if not running:
+                    container["status"] = "exited"
+                state["containers"][container["name"]] = container
+                if container["image"] not in state["images"]:
+                    state["images"].append(container["image"])
+            for volume in CLASSIC_VOLUMES:
+                state["volumes"][f"{CLASSIC_PROJECT}_{volume}"] = {
+                    "driver": "local",
+                    "labels": {"com.docker.compose.project": CLASSIC_PROJECT, "com.docker.compose.volume": volume},
+                    "options": {"device": str(data / volume), "o": "bind", "type": "none"},
+                }
+        self.update_docker(add)
+        return project
+
+    # Running the move ------------------------------------------------------------------------
+
+    def move_check(self, data=None):
+        result = self.success("move_check", str(self.data if data is None else data))
+        self.assertEqual(result.stdout.count("\n"), 1, "The check prints one line of JSON")
+        check = json.loads(result.stdout)
+        self.assertEqual(set(check), {"ready", "problems", "notes", "release", "target", "data_folder", "space_needed",
+                                      "space_free", "copied_settings", "left_out_settings"})
+        return check
+
+    def call_killable(self, *args):
+        """Run the controller so that the fake docker can kill it, as a power loss would."""
+        result = subprocess.run(
+            ["bash", "-c", 'export FAKE_KILL_PID=$$; exec bash "$@"', "bash", str(self.controller), *args],
+            env=self.env, text=True, capture_output=True, timeout=60, stdin=subprocess.DEVNULL,
+        )
+        self.assert_no_secrets(result.stdout + result.stderr)
+        return result
+
+    def move_record(self):
+        path = self.container / ".unraid/move.json"
+        self.assert_no_secrets(path.read_text())
+        self.assertEqual(stat_mode(path), 0o600)
+        return json.loads(path.read_text())
+
+    def classic_containers(self):
+        return {container["service"]: container for container in self.docker_state()["containers"].values()
+                if container.get("project") == CLASSIC_PROJECT}
+
+    def classic_running(self):
+        return sorted(service for service, container in self.classic_containers().items()
+                      if container["status"] == "running")
+
+    def located_calls(self):
+        """The docker calls, each with "classic", "container" or "other" for the folder it ran in."""
+        calls = []
+        if not self.docker_log.exists():
+            return calls
+        for line in self.docker_log.read_text().splitlines():
+            entry = json.loads(line)
+            if "args" not in entry:
+                continue
+            where = {str(self.project): "classic", str(self.container): "container"}.get(entry["cwd"], "other")
+            calls.append((where, entry["args"]))
+        return calls
+
+    def backup_ids(self):
+        return sorted(path.name for path in self.upgrades.glob("backup-*"))
+
+
+def stat_mode(path):
+    return os.stat(path).st_mode & 0o7777
