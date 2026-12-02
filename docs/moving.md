@@ -48,7 +48,7 @@ Keep a separate backup on another disk before you move.
 The result shows:
 
 - "The move can start. Fluxer 2026.1124.80040 moves to Fluxer *release* in *folder*." or "Fix the problems below, then check the move again."
-- **Problems**: each problem stops the move.
+- **Problems**: each problem stops the move. [Move problems](troubleshooting.md#move-problems) lists them with what to do.
 - **Notes**: the route change, the search reindex, how long Fluxer is offline, and a note for an array disk.
 - **Space needed** and **Free space** for the data folder.
 - The settings that the move copies to `fluxer.env`, and the settings that it leaves out.
@@ -169,7 +169,7 @@ A move that fails puts things back by itself. It:
 The message starts with the step, such as "The move failed while copying the data from the old containers." It gives the reason and says what runs now, such as "Fluxer runs in the old containers again." Unraid sends the alert "Fluxer move failed".
 
 1. Read the `Move:` lines and the Docker output in `/var/log/fluxer-unraid.log`.
-2. Correct the cause.
+2. Correct the cause. [Move failures](troubleshooting.md#move-failures) lists the reasons.
 3. If the message says "The old containers did not start again.", check them in the **Docker** tab and select **Start Fluxer**.
 4. Select **Check the move**, then **Move Fluxer** again.
 

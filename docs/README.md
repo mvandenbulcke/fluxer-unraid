@@ -25,6 +25,7 @@ New installs run Fluxer in a single container. Installs made with plugin version
 | Run, upgrade, or restore a classic install | [Classic installs](installation.md#classic-installs) |
 | Remove old classic backups | [Backup retention](installation.md#set-a-backup-retention-period) |
 | Fix an error message from the plugin | [Messages and fixes](troubleshooting.md#messages-and-fixes) |
+| Fix a problem with the move | [Move problems](troubleshooting.md#move-problems) and [Move failures](troubleshooting.md#move-failures) |
 | Fix a connection or client problem | [Troubleshooting](troubleshooting.md) |
 | Recover a classic install from a failed upgrade or restore | [Recovery guide](manual-deployment.md#recover-from-an-upgrade) |
 | Run the classic layout by hand or configure an outbound VPN | [Manual deployment](manual-deployment.md) |
