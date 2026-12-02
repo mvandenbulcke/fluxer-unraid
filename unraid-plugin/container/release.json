@@ -1,0 +1,7 @@
+{
+  "release": "2026.1201.184727",
+  "image": "ghcr.io/fluxerapp/fluxer:2026.1201.184727@sha256:63900f5b8eab42b1909429a08eb0b5801b9f34a51107d6fdb5e1baf5419e24d6",
+  "cloudflared": "cloudflare/cloudflared:2026.10.3@sha256:faa8e0a1475f137c910be6025f43c8e4092fdd35461b31e19fd1390657a1ff39",
+  "source_commit": "219b4782421006471c1fefe4a5a2d0157f72394b",
+  "checked_on": "2026-12-02"
+}

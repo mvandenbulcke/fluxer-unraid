@@ -58,7 +58,7 @@ UPGRADE_FILES = {
 }
 PLUGIN_SUFFIXES = {
     ".cfg", ".cron", ".css", ".html", ".js", ".json", ".md", ".page", ".php",
-    ".png", ".sh", ".svg", ".tsv", ".txt",
+    ".png", ".sh", ".svg", ".tsv", ".txt", ".yaml",
 }
 FORBIDDEN_COMPONENTS = {".git", ".env", "data", "secrets", "backups", "dist"}
 MANAGED_INGRESS_LIST = "unraid-plugin/managed-ingress.txt"

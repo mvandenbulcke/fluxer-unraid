@@ -453,6 +453,29 @@ class UnraidPackageTests(unittest.TestCase):
                     self.assertEqual(member.mode, 0o755 if relative.startswith("scripts/") else 0o644)
                     self.assertEqual(archive.extractfile(member).read(), (ROOT / "unraid-plugin" / relative).read_bytes())
 
+    def test_package_contains_the_single_container_bundle(self):
+        output = self.build_repository()
+        archive_path = next(output.glob("fluxer-unraid-*.tar.gz"))
+        with tarfile.open(archive_path, "r:gz") as archive:
+            for relative in (
+                "container/compose.yaml", "container/compose.move.yaml", "container/release.json",
+                "scripts/container.sh", "scripts/move.sh",
+            ):
+                with self.subTest(relative=relative):
+                    member = archive.getmember(str(PREFIX / relative))
+                    self.assertEqual(member.mode, 0o755 if relative.startswith("scripts/") else 0o644)
+                    self.assertEqual(archive.extractfile(member).read(), (ROOT / "unraid-plugin" / relative).read_bytes())
+
+    def test_single_container_images_are_pinned_by_digest(self):
+        release = json.loads((ROOT / "unraid-plugin/container/release.json").read_text())
+        self.assertRegex(release["release"], r"^[0-9]{4}\.[0-9]{3,4}\.[0-9]+$")
+        self.assertRegex(release["image"], rf"^ghcr\.io/fluxerapp/fluxer:{re.escape(release['release'])}@sha256:[0-9a-f]{{64}}$")
+        self.assertRegex(release["cloudflared"], r"^cloudflare/cloudflared:[0-9.]+@sha256:[0-9a-f]{64}$")
+        compose = (ROOT / "unraid-plugin/container/compose.yaml").read_text()
+        self.assertIn("\nname: fluxer-container\n", compose)
+        self.assertIn("    image: ${FLUXER_IMAGE:?", compose)
+        self.assertIn("    image: ${CLOUDFLARED_IMAGE:?", compose)
+
     def test_archive_bytes_do_not_depend_on_output_folder_or_source_metadata(self):
         first = self.build_successfully()
         for relative in FIXTURE_FILES:
@@ -530,7 +553,8 @@ class UnraidPackageTests(unittest.TestCase):
     def test_maintenance_jobs_append_to_the_private_log(self):
         jobs = [line for line in (ROOT / "unraid-plugin/backup-retention.cron").read_text().splitlines()
                 if line and not line.startswith("#")]
-        self.assertEqual([job.split()[-6] for job in jobs], ["auto_upgrade_run", "retention_cleanup", "certificate_check"])
+        self.assertEqual([job.split()[-6] for job in jobs],
+                         ["auto_upgrade_run", "retention_cleanup", "certificate_check", "backup_copy_run"])
         for job in jobs:
             with self.subTest(job=job):
                 self.assertIn(" umask 077; /usr/local/emhttp/plugins/fluxer/scripts/fluxerctl ", job)

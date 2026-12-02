@@ -1,0 +1,54 @@
+# Managed by the Fluxer plugin for Unraid. Start and upgrades replace this file.
+# Put your own changes in compose.override.yaml next to it.
+name: fluxer-container
+services:
+  fluxer:
+    image: ${FLUXER_IMAGE:?Set up Fluxer in Settings > Fluxer}
+    container_name: fluxer
+    restart: unless-stopped
+    stop_grace_period: 130s
+    env_file: fluxer.env
+    environment:
+      FLUXER_INSTALL_METHOD: compose
+    ports:
+      - target: 7881
+        published: "7881"
+        host_ip: ${FLUXER_NAS_IP:?Set the NAS LAN address in Settings > Fluxer}
+        protocol: tcp
+      - target: 7882
+        published: "7882"
+        host_ip: ${FLUXER_NAS_IP:?Set the NAS LAN address in Settings > Fluxer}
+        protocol: udp
+    volumes:
+      - type: bind
+        source: ${FLUXER_DATA_FOLDER:?Set the data folder in Settings > Fluxer}
+        target: /var/lib/fluxer
+        bind:
+          create_host_path: false
+    labels:
+      net.unraid.docker.icon: https://raw.githubusercontent.com/mvandenbulcke/fluxer-unraid/main/icon.svg
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+  cloudflared:
+    image: ${CLOUDFLARED_IMAGE:?Set up Fluxer in Settings > Fluxer}
+    container_name: fluxer-cloudflared
+    restart: unless-stopped
+    user: "0:0"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    command: [tunnel, --no-autoupdate, run, --token-file, /run/secrets/cloudflare-tunnel-token]
+    secrets: [cloudflare-tunnel-token]
+    depends_on:
+      fluxer:
+        condition: service_started
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+secrets:
+  cloudflare-tunnel-token:
+    file: ./secrets/cloudflare-tunnel-token
