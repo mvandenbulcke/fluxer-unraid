@@ -1536,10 +1536,12 @@ container_backup_copy_skip() {
   container_copy_log 'Skipped. Another Fluxer operation is in progress.'
 }
 
+# Cron sends standard output and standard error to the same log, so the reason appears only in the dated line.
+# fail would print it again. The copy has no EXIT trap that reads the failure variables.
 container_copy_fail() {
   container_copy_log "Failed. $1"
   notify_failure 'Fluxer backup copy failed' "$1"
-  fail "$1"
+  exit 1
 }
 
 # The daily job copies the finished backups to the copy folder and keeps the newest copies.

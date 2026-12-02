@@ -1291,10 +1291,19 @@ class BackupTests(ContainerTestCase):
         self.assertEqual(list(copy.iterdir()), [])
         fcntl.flock(lock, fcntl.LOCK_UN)
         shutil.rmtree(copy)
+        reason = f"The copy folder {copy} is missing. Check that its share or disk is available."
+        # Like the cron job, send both outputs to one log.
+        log = self.base / "fluxer-unraid.log"
+        job = subprocess.run(["bash", "-c", 'bash "$0" backup_copy_run >> "$1" 2>&1', str(self.controller), str(log)],
+                             env=self.env, stdin=subprocess.DEVNULL)
+        self.assertEqual(job.returncode, 1)
+        self.assertRegex(log.read_text(), rf"\A{DATED} Backup copy: Failed. {re.escape(reason)}\n\Z")
         result = self.failure("backup_copy_run")
-        self.assertRegex(result.stdout, rf"{DATED} Backup copy: Failed. The copy folder {re.escape(str(copy))} is missing.")
+        self.assertRegex(result.stdout, rf"\A{DATED} Backup copy: Failed. {re.escape(reason)}\n\Z")
+        self.assertEqual(result.stderr, "")
         alerts = self.notifications()
         self.assertEqual(alerts[-1][alerts[-1].index("-s") + 1], "Fluxer backup copy failed")
+        self.assertEqual(alerts[-1][alerts[-1].index("-d") + 1], reason)
 
     def test_scheduled_copy_runs_two_hours_after_the_backup_hour_in_utc(self):
         copy = self.mnt / "user/backups/fluxer"
