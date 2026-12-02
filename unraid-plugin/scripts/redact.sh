@@ -7,10 +7,11 @@
 # From each settings file (a name ending in .env, or the file .env) it hides the value of every
 # setting whose name contains SECRET, PASSWORD, PASSWD, TOKEN, KEY, COOKIE, PRIVATE or CREDENTIAL.
 # Any other file is a secret file, such as secrets/cloudflare-tunnel-token, and it hides the whole
-# content. Values shorter than 6 characters are not hidden, because they would hide common words.
+# content. Values shorter than 8 characters are not hidden, because they would hide common words,
+# such as the public default fluxer of LIVEKIT_API_KEY.
 # Missing or unreadable files are skipped. Each hidden value becomes [hidden].
 
-redact_min_length=6
+redact_min_length=8
 
 # Prints the secret values of one file, one per line.
 redact_values() {
@@ -19,7 +20,7 @@ redact_values() {
   case "${file##*/}" in
     .env | *.env)
       while IFS= read -r line || [[ -n "$line" ]]; do
-        [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
+        [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=(.*)$ ]] || continue
         key=${BASH_REMATCH[2]}
         value=${BASH_REMATCH[3]}
         [[ "${key^^}" =~ (SECRET|PASSWORD|PASSWD|TOKEN|KEY|COOKIE|PRIVATE|CREDENTIAL) ]] || continue

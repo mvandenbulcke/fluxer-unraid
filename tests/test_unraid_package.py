@@ -553,8 +553,10 @@ class UnraidPackageTests(unittest.TestCase):
     def test_maintenance_jobs_append_to_the_private_log(self):
         jobs = [line for line in (ROOT / "unraid-plugin/backup-retention.cron").read_text().splitlines()
                 if line and not line.startswith("#")]
-        self.assertEqual([job.split()[-6] for job in jobs],
-                         ["auto_upgrade_run", "retention_cleanup", "certificate_check", "backup_copy_run"])
+        self.assertEqual([job.split(" >> ")[0].split("/fluxerctl ")[1] for job in jobs],
+                         ["auto_upgrade_run", "retention_cleanup", "certificate_check", "backup_copy_run scheduled"])
+        self.assertEqual([job.split()[:5] for job in jobs][-1], ["45", "*", "*", "*", "*"],
+                         "The copy runs hourly and copies once a day, after Fluxer's backup hour in UTC")
         for job in jobs:
             with self.subTest(job=job):
                 self.assertIn(" umask 077; /usr/local/emhttp/plugins/fluxer/scripts/fluxerctl ", job)

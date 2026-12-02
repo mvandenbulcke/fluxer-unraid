@@ -420,14 +420,16 @@ container_names_error() {
 # ---------------------------------------------------------------------------------------------
 # Data folder rules
 
-# Prints the pools, one per line.
+# Prints the mounted pools, one per line. Unraid can keep a configuration for a pool that is not
+# mounted, such as the boot pool, and Fluxer cannot use that pool.
 container_pools() {
   local cfg name
   for cfg in "$container_pools_dir"/*.cfg; do
     [[ -f "$cfg" ]] || continue
     name=${cfg##*/}
     name=${name%.cfg}
-    if [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]]; then printf '%s\n' "$name"; fi
+    [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || continue
+    if mountpoint -q -- "$upgrade_mount_root/$name" 2>/dev/null; then printf '%s\n' "$name"; fi
   done
   return 0
 }
@@ -438,7 +440,7 @@ container_is_pool() { [[ "$1" =~ ^[A-Za-z0-9._-]+$ && -f "$container_pools_dir/$
 container_suggested_data_folder() {
   local pool first
   pool=$(env_value shareCachePool "$container_shares_dir/appdata.cfg" 2>/dev/null) || pool=''
-  if ! container_is_pool "$pool"; then
+  if ! container_is_pool "$pool" || ! mountpoint -q -- "$upgrade_mount_root/$pool" 2>/dev/null; then
     first=$(container_pools | head -n 1)
     pool=$first
   fi
@@ -483,7 +485,7 @@ container_path_link_error() {
 # Prints a reason when a folder cannot hold the Fluxer data. With new, the folder must also be new or
 # empty and outside the Fluxer folders. Usage: data_folder_error PATH [new]
 data_folder_error() {
-  local path=$1 mode=${2:-} root=$upgrade_mount_root rest name share kind error fs cfg use pool classic_data
+  local path=$1 mode=${2:-} root=$upgrade_mount_root rest name share kind error fs cfg use pool pool2 classic_data
   if (( ${#path} > 255 )) || [[ "$path" != /* || "$path" == *[!A-Za-z0-9._/-]* || "$path" == *//* ||
     "$path" == */./* || "$path" == */../* || "$path" == */. || "$path" == */.. || "$path" == */ ]]; then
     printf 'Enter the data folder as a full path, such as %s/cache/appdata/fluxer-data, with letters, digits, dots, dashes and underscores only.' "$root"
@@ -538,7 +540,11 @@ data_folder_error() {
   if [[ -f "$cfg" ]]; then
     use=$(env_value shareUseCache "$cfg" 2>/dev/null) || use=''
     pool=$(env_value shareCachePool "$cfg" 2>/dev/null) || pool=''
-    if [[ "$kind" == pool && "$use" == yes && "$pool" == "$name" ]] || [[ "$kind" == disk && "$use" == prefer ]]; then
+    pool2=$(env_value shareCachePool2 "$cfg" 2>/dev/null) || pool2=''
+    # yes moves files from the primary pool to the secondary storage, and prefer moves them back.
+    if [[ "$kind" == pool && "$use" == yes && "$pool" == "$name" ]] ||
+      [[ "$kind" == pool && "$use" == prefer && -n "$pool" && "$pool2" == "$name" ]] ||
+      [[ "$kind" == disk && "$use" == prefer && -z "$pool2" ]]; then
       printf 'The mover moves the files of the share %s off %s. Choose a share that stays on that device, such as appdata.' "$share" "$name"
       return 0
     fi
@@ -1387,6 +1393,15 @@ container_backups_json() {
 
 container_copy_log() { container_log 'Backup copy' "$1"; }
 
+# Cron starts the copy every hour, because Fluxer takes its daily backup at FLUXER_BACKUP_HOUR in
+# UTC and the NAS clock can be in any time zone. The copy runs once a day, two hours after that.
+container_backup_copy_due() {
+  local hour
+  hour=$(env_value FLUXER_BACKUP_HOUR "$container_dir/fluxer.env" 2>/dev/null) || hour=3
+  [[ "$hour" =~ ^([0-9]|1[0-9]|2[0-3])$ ]] || hour=3
+  (( 10#$(date -u '+%H') == (hour + 2) % 24 ))
+}
+
 # Logs one line when the daily copy cannot run because another operation holds the lock.
 container_backup_copy_skip() {
   local layout copy
@@ -1404,6 +1419,7 @@ container_copy_fail() {
 }
 
 # The daily job copies the finished backups to the copy folder and keeps the newest copies.
+# Cron passes scheduled; Settings can also run it at once without it.
 container_backup_copy_run() {
   local layout settings copy keep data error name leftover index=0 copied_count=0 removed_count=0
   local -A wanted=() present=() source=()

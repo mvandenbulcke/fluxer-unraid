@@ -244,6 +244,11 @@ class DataFolderTests(ContainerTestCase):
         self.assertEqual(self.setup_error(self.mnt / "disk1/system/fluxer"),
                          "The mover moves the files of the share system off disk1. Choose a share that stays on that "
                          "device, such as appdata.")
+        # prefer moves files from the secondary pool back to the primary pool.
+        (self.shares / "games.cfg").write_text('shareUseCache="prefer"\nshareCachePool="nand"\nshareCachePool2="zfs-capacity"\n')
+        self.assertEqual(self.setup_error(self.mnt / "zfs-capacity/games/fluxer"),
+                         "The mover moves the files of the share games off zfs-capacity. Choose a share that stays on "
+                         "that device, such as appdata.")
         # A share whose primary pool is another device, or one that only fills the array, stays put.
         self.success("setup", DOMAIN, str(self.mnt / "zfs-capacity/media/fluxer"), NAS_IP)
         self.env["FLUXER_CONTAINER_DIR"] = str(self.base / "second")
@@ -722,6 +727,14 @@ class InfoTests(ContainerTestCase):
         self.assertEqual(self.info()["setup"]["suggested"], f"{self.mnt}/zfs-capacity/appdata/fluxer-data")
         (self.shares / "appdata.cfg").unlink()
         self.assertEqual(self.info()["setup"]["suggested"], f"{self.mnt}/nand/appdata/fluxer-data")
+        # Unraid keeps a configuration for pools that are not mounted, such as the boot pool.
+        (self.pools / "boot.cfg").write_text('diskShareEnabled="no"\n')
+        (self.shares / "appdata.cfg").write_text('shareUseCache="only"\nshareCachePool="boot"\n')
+        self.assertEqual(self.info()["setup"], {"pools": ["nand", "zfs-capacity"],
+                                                "suggested": f"{self.mnt}/nand/appdata/fluxer-data"})
+        result = self.call("setup", DOMAIN, str(self.mnt / "boot/appdata/fluxer-data"), NAS_IP)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(result.stderr.strip(), f"{self.mnt}/boot is not mounted. Start the array, then retry.")
         for path in self.pools.iterdir():
             path.unlink()
         self.assertEqual(self.info()["setup"], {"pools": [], "suggested": None})
@@ -1114,6 +1127,30 @@ class BackupTests(ContainerTestCase):
         self.assertRegex(result.stdout, rf"{DATED} Backup copy: Failed. The copy folder {re.escape(str(copy))} is missing.")
         alerts = self.notifications()
         self.assertEqual(alerts[-1][alerts[-1].index("-s") + 1], "Fluxer backup copy failed")
+
+    def test_scheduled_copy_runs_two_hours_after_the_backup_hour_in_utc(self):
+        copy = self.mnt / "user/backups/fluxer"
+        self.success("backup_settings", "daily", "7", "3", str(copy))
+        backup = self.write_backup(backup_name("20261128-030000"))
+        settings = self.container / "fluxer.env"
+        text = settings.read_text()
+        self.assertIn("FLUXER_BACKUP_HOUR=3\n", text)
+        now = datetime.datetime.now(datetime.timezone.utc).hour
+        settings.write_text(text.replace("FLUXER_BACKUP_HOUR=3\n", f"FLUXER_BACKUP_HOUR={(now + 12) % 24}\n"))
+        lock = self.hold_lock()
+        self.assertEqual(self.success("backup_copy_run", "scheduled").stdout, "",
+                         "Outside its hour the hourly job leaves before the lock, without a log line")
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        self.assertEqual(list(copy.iterdir()), [])
+        for _ in range(3):
+            now = datetime.datetime.now(datetime.timezone.utc).hour
+            settings.write_text(text.replace("FLUXER_BACKUP_HOUR=3\n", f"FLUXER_BACKUP_HOUR={(now - 2) % 24}\n"))
+            result = self.success("backup_copy_run", "scheduled")
+            if datetime.datetime.now(datetime.timezone.utc).hour == now:
+                break
+        self.assertIn(f"Copied {backup.name}.", result.stdout)
+        self.assertEqual(self.failure("backup_copy_run", "now").stderr.strip(),
+                         "The backup copy takes only the word scheduled.")
 
     def test_backup_copy_run_does_nothing_for_the_classic_layout(self):
         self.success("backup_settings", "daily", "7", "3", str(self.mnt / "user/backups/fluxer"))

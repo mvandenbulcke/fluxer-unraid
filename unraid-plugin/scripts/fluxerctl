@@ -632,7 +632,9 @@ case "$action" in
     [[ $# == 3 || $# == 4 ]] || fail 'Backup settings need the schedule, the number of backups to keep, the number of copies to keep and an optional copy folder.'
     ;;
   backup_copy_run)
-    [[ $# == 0 ]] || fail 'The backup copy takes no arguments.'
+    [[ $# == 0 || ( $# == 1 && "$1" == scheduled ) ]] || fail 'The backup copy takes only the word scheduled.'
+    # Cron starts it hourly. Leave before the lock, so that the other hours log nothing.
+    if [[ $# == 1 ]] && ! container_backup_copy_due; then exit 0; fi
     ;;
   upgrade|restore|retention_set|retention_cleanup|auto_upgrade_set|auto_upgrade_run) ;;
   *) fail 'Use setup, check, start, stop, status, setup_token, certificate_check, autostart, action_info, container_info, upgrade_info, upgrade, release_upgrade, restore_info, restore, backup_now, backup_settings, backup_restore, backup_copy_run, retention_info, retention_set, retention_cleanup, auto_upgrade_info, auto_upgrade_set, auto_upgrade_run, move_check, move, move_finish, or move_undo.' ;;
