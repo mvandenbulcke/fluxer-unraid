@@ -7,9 +7,9 @@
   <Support>https://github.com/mvandenbulcke/fluxer-unraid/issues</Support>
   <Overview>Unofficial beta installer for a new Fluxer instance on Unraid® 7. Unraid® is a registered trademark of Lime Technology, Inc. This application is not affiliated with, endorsed, or sponsored by Lime Technology, Inc.
 
-Install Compose Manager Plus first. The Settings page configures the official Docker Compose stack. Web access uses Cloudflare Tunnel and Traefik.
+Install Compose Manager Plus first. The Settings page sets up Fluxer's official single container image with its data on a pool you choose. Web access uses Cloudflare Tunnel. Setup needs only the tunnel token. Fluxer makes scheduled backups, and the plugin can copy them to another disk.
 
-Calls connect directly through router forwards for TCP 7881 and UDP 7882 to the NAS LAN address. LiveKit detects the public IP address automatically. Callers need no VPN. Setup requires Cloudflare DNS and tunnel tokens. Removing this plugin keeps existing containers and data.</Overview>
+Calls connect directly through router forwards for TCP 7881 and UDP 7882 to the NAS LAN address. Callers need no VPN. Installs of the older multi-container layout keep working and can move to the single container from the Settings page. Removing this plugin keeps existing containers and data.</Overview>
   <Category>Tools:Utilities</Category>
   <Icon>https://raw.githubusercontent.com/mvandenbulcke/fluxer-unraid/main/icon.svg</Icon>
   <ReadMe>https://github.com/mvandenbulcke/fluxer-unraid#readme</ReadMe>

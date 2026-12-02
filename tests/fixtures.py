@@ -29,6 +29,9 @@ DATA_VOLUMES = (
     "edge-data", "edge-config", "postgres-data", "valkey-data", "nats-data",
     "meilisearch-data", "seaweedfs-data", "media-proxy-tmp",
 )
+SECRETS = ("private-test-dns-token", "private-test-tunnel-token", "private-test-database-key")
+# The controller writes these dated lines to /var/log/fluxer-unraid.log through its standard output.
+DATED = r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} "
 LIVE_FILES = {
     "secrets/cloudflare-dns-token": b"private-test-dns-token",
     "secrets/cloudflare-tunnel-token": b"private-test-tunnel-token",
@@ -54,6 +57,13 @@ if not args:
 with Path(os.environ['FAKE_DOCKER_LOG']).open('a') as log:
     log.write(json.dumps(args) + '\\n')
 project = Path(os.environ['FLUXER_PROJECT_DIR'])
+# FAKE_COMPOSE_ECHO is a line that Compose prints, such as a diagnostic that repeats a secret value.
+echo = os.environ.get('FAKE_COMPOSE_ECHO')
+if echo and args[0] == 'compose' and any(step in args for step in ('config', 'pull', 'stop', 'up')):
+    # The configuration goes to standard output as JSON, so it echoes only on standard error.
+    if 'config' not in args:
+        print(echo, flush=True)
+    print(echo, file=sys.stderr, flush=True)
 if args == ['version', '--format', '{{.Server.Version}}']:
     print('29.0.0')
 elif args[:2] == ['ps', '-a']:
@@ -365,9 +375,17 @@ class UnraidUpgradeFixture:
             ["bash", "-c", 'export FAKE_KILL_PID=$$; exec bash "$@"', "bash", str(self.controller), *args],
             env=self.env, text=True, capture_output=True, timeout=30,
         )
-        for secret in ("private-test-dns-token", "private-test-tunnel-token", "private-test-database-key"):
+        for secret in SECRETS:
             self.assertNotIn(secret, result.stdout + result.stderr)
         return result
+
+    def assert_no_secrets(self, *texts, secrets=SECRETS):
+        """Check log output, JSON, or status files for the fake secrets."""
+        for text in texts:
+            if isinstance(text, Path):
+                text = text.read_text()
+            for secret in secrets:
+                self.assertNotIn(secret, text)
 
     def info(self):
         status = self.call("upgrade_info")

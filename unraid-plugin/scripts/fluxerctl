@@ -16,6 +16,23 @@ action_status_file="$state_dir/action.json"
 # A first start downloads about 20 images. Stop waiting after 45 minutes.
 start_timeout=${FLUXER_START_TIMEOUT:-2700}
 [[ "$start_timeout" =~ ^[1-9][0-9]{0,5}$ ]] || start_timeout=2700
+# The single container keeps its project here. Its data folder is wherever the owner chose.
+container_dir=${FLUXER_CONTAINER_DIR:-/mnt/user/appdata/fluxer-container}
+# Unraid keeps one file for each pool and each share here. Tests use other folders.
+container_pools_dir=${FLUXER_POOLS_DIR:-/boot/config/pools}
+container_shares_dir=${FLUXER_SHARES_DIR:-/boot/config/shares}
+# Fluxer runs as this user and group and owns its data folder. Tests that run without root use their own.
+container_data_owner=${FLUXER_TEST_DATA_OWNER:-65532:65532}
+[[ "$container_data_owner" =~ ^[0-9]{1,10}:[0-9]{1,10}$ ]] || container_data_owner=65532:65532
+# Seconds between health checks. Tests also set an upper limit in seconds for every wait.
+container_poll_interval=${FLUXER_POLL_INTERVAL:-5}
+[[ "$container_poll_interval" =~ ^[0-9]{1,3}$ ]] || container_poll_interval=5
+container_wait_cap=${FLUXER_WAIT_LIMIT:-}
+[[ -z "$container_wait_cap" || "$container_wait_cap" =~ ^[1-9][0-9]{0,5}$ ]] || container_wait_cap=''
+# True after this process takes the lock.
+lock_owned=false
+# Log lines and Docker output go to the log on this descriptor, also from inside command substitutions.
+exec 8>&1
 action=${1:-status}
 shift || true
 action_name=''
@@ -26,13 +43,15 @@ action_message=''
 action_failure=''
 
 # Cleanup traps save this reason in the status that Settings shows.
-fail() { upgrade_failure=$*; action_failure=$*; printf '%s\n' "$*" >&2; exit 1; }
+fail() { upgrade_failure=$*; action_failure=$*; operation_failure=$*; printf '%s\n' "$*" >&2; exit 1; }
 notify_failure() {
   local notify=${FLUXER_NOTIFY_SCRIPT:-/usr/local/emhttp/webGui/scripts/notify}
   [[ -f "$notify" && -x "$notify" ]] || return 0
   "$notify" -e 'Fluxer' -s "$1" -d "$2" -i 'alert' </dev/null >/dev/null 2>&1 || true
   return 0
 }
+# shellcheck source=redact.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/redact.sh"
 # shellcheck source=upgrade.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/upgrade.sh"
 # shellcheck source=restore.sh
@@ -41,6 +60,10 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/restore.sh"
 source "$(dirname -- "${BASH_SOURCE[0]}")/retention.sh"
 # shellcheck source=auto-upgrade.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/auto-upgrade.sh"
+# shellcheck source=container.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/container.sh"
+# shellcheck source=move.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/move.sh"
 # Like Docker Compose, the last assignment wins. One pair of matching outer quotes is removed.
 env_value() {
   local line value found=false env_file=${2:-$project_dir/.env}
@@ -326,6 +349,52 @@ action_status_record() {
   fi
   printf '{}'
 }
+# A background action that the lock refuses saves the refusal here, apart from operation.json, which
+# belongs to the operation that holds the lock. Settings matches it to the request ID of its request.
+refused_status_file="$state_dir/refused.json"
+write_refused_status() {
+  local temporary
+  command -v jq >/dev/null || return 0
+  if [[ ! -e "$state_dir" && ! -L "$state_dir" ]]; then mkdir -m 700 -- "$state_dir" 2>/dev/null || return 0; fi
+  retention_private_directory "$state_dir" || return 0
+  [[ ! -L "$refused_status_file" && ( ! -e "$refused_status_file" || -f "$refused_status_file" ) ]] || return 0
+  temporary=$(mktemp "$state_dir/.refused-XXXXXX" 2>/dev/null) || return 0
+  if ! jq -n --arg action "$1" --arg request_id "$2" --arg message "$3" --arg finished_at "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" '
+    {action: $action, request_id: $request_id, message: $message, finished_at: $finished_at}' > "$temporary" ||
+    ! mv -f -- "$temporary" "$refused_status_file"; then
+    rm -f -- "$temporary"
+  fi
+  return 0
+}
+# Prints the last refused background request for container_info, or null.
+refused_info() {
+  if command -v jq >/dev/null && retention_private_directory "$state_dir" && retention_private_file "$refused_status_file"; then
+    jq -ce 'select(type == "object") |
+      {action: (.action | strings), request_id: (.request_id | strings | select(test("^[0-9a-f]{32}$"))),
+       message: (.message | strings), finished_at: (.finished_at | strings)}' "$refused_status_file" 2>/dev/null && return 0
+  fi
+  printf 'null'
+}
+# Background actions take the request ID as their last argument. Usage: refuse_background_request ARGUMENT...
+refuse_background_request() {
+  local argument label
+  case "$action" in
+    upgrade|release_upgrade) label=Upgrade ;;
+    restore|backup_restore) label=Restore ;;
+    backup_now) label=Backup ;;
+    move) label=Move ;;
+    move_finish) label='Finish move' ;;
+    move_undo) label='Undo move' ;;
+    *) return 0 ;;
+  esac
+  for argument in "$@"; do
+    [[ "$argument" =~ $request_id_pattern ]] || continue
+    write_refused_status "$action" "$argument" "$container_busy_message"
+    container_log "$label" "Refused. $container_busy_message"
+    return 0
+  done
+  return 0
+}
 # Settings polls while locked is true. It does not read the status text.
 action_info() {
   local record locked=false
@@ -361,10 +430,72 @@ run_start_script() {
   (( code == 0 )) || exit "$code"
   return 0
 }
+classic_start() {
+  local proxy_containers
+  check_upgrade_pending
+  [[ -f "$project_dir/.env" ]] || fail 'Configure Fluxer before you start it.'
+  check_runtime
+  check_project_ownership
+  enter_project_dir
+  update_managed_ingress
+  # New proxy containers read the saved tokens. Only existing ones need a forced restart.
+  proxy_containers=$(docker compose ps -a -q traefik cloudflared 2>/dev/null) || proxy_containers=''
+  action_step='Docker Compose could not start Fluxer'
+  run_start_script
+  if [[ -f .cloudflare-tokens-changed ]]; then
+    if [[ -n "$proxy_containers" ]]; then
+      action_step='Docker Compose could not apply the new Cloudflare tokens'
+      docker compose up -d --force-recreate traefik cloudflared
+    fi
+    rm -f -- .cloudflare-tokens-changed
+  fi
+  action_step='Fluxer did not start'
+  : > .unraid-autostart
+  chmod 600 .unraid-autostart
+  action_message='Fluxer start completed. The services can need several minutes to become healthy.'
+  printf '%s\n' "$action_message"
+}
+classic_stop() {
+  [[ -f "$project_dir/.env" ]] || fail 'Fluxer has no saved settings.'
+  compose_available || fail 'Install Compose Manager Plus to manage this stack.'
+  check_project_ownership
+  cd "$project_dir"
+  rm -f -- .unraid-autostart
+  action_step='Docker Compose could not stop Fluxer'
+  docker compose stop --timeout "$upgrade_stop_timeout"
+  action_message='Fluxer stopped. Its data and settings remain in appdata.'
+  printf '%s\n' "$action_message"
+}
+# Actions refuse to run while the move runs, or after it stopped before it finished.
+refuse_during_move() {
+  case "$1" in
+    moving) fail "$container_busy_message" ;;
+    move_interrupted) fail "$container_interrupted_message" ;;
+  esac
+  return 0
+}
+request_id_pattern='^[0-9a-f]{32}$'
+# The marker that keeps Fluxer running after a reboot. Stop removes it.
+autostart_marker="$project_dir/.unraid-autostart"
 
 case "$action" in
   status)
     [[ $# == 0 ]] || fail 'Status takes no arguments.'
+    layout=$(fluxer_layout)
+    case "$layout" in
+      container|moved)
+        container_status "$layout"
+        exit 0
+        ;;
+      moving)
+        printf '%s\n' 'Operation in progress.' 'Fluxer is moving to the single container. Wait for the move to finish.'
+        exit 0
+        ;;
+      move_interrupted)
+        printf '%s\n' "$container_interrupted_message"
+        exit 0
+        ;;
+    esac
     # This line is for the terminal. Settings reads the lock state from action_info.
     if lock_held; then
       printf '%s\n' 'Operation in progress.'
@@ -389,6 +520,8 @@ case "$action" in
     ;;
   certificate_check)
     [[ $# == 0 ]] || fail 'The certificate check takes no arguments.'
+    # Only the old containers use Traefik certificates. The single container runs behind the tunnel.
+    [[ $(fluxer_layout) == classic ]] || exit 0
     # The daily job warns only while Fluxer should run. Stop removes the autostart marker.
     if retention_array_available && [[ -f "$project_dir/.env" && -f "$project_dir/.unraid-autostart" ]] &&
       read_certificate && [[ "$certificate_state" == expiring || "$certificate_state" == expired ]]; then
@@ -403,24 +536,61 @@ case "$action" in
   autostart)
     [[ $# == 0 ]] || fail 'Autostart takes no arguments.'
     action_name=autostart
-    if upgrade_pending; then
-      # Docker restarts containers that ran at a power loss. Stop them under the lock.
-      action=autostart_recovery
-    else
-      # Stop removes this marker, so a user stop is kept. Stop can also run during these waits, so check again.
-      [[ -f "$project_dir/.unraid-autostart" && -f "$project_dir/.env" ]] || exit 0
-      for (( attempt=0; attempt<40; attempt++ )); do
-        [[ -f "$project_dir/.unraid-autostart" ]] || exit 0
-        if compose_available && nas_address_ready; then break; fi
-        sleep 3
-      done
-      [[ -f "$project_dir/.unraid-autostart" ]] || exit 0
-      action=start
-    fi
+    layout=$(fluxer_layout)
+    case "$layout" in
+      none)
+        container_log 'Automatic start' 'Skipped. Fluxer is not set up.'
+        exit 0
+        ;;
+      moving)
+        container_log 'Automatic start' 'Skipped. The move to the single container is in progress.'
+        exit 0
+        ;;
+      move_interrupted)
+        container_log 'Automatic start' "Skipped. $container_interrupted_message"
+        notify_failure 'Fluxer did not start' "$container_interrupted_message"
+        exit 0
+        ;;
+      container|moved)
+        # Stop removes this marker, so a user stop is kept. Stop can also run during these waits, so check again.
+        autostart_marker=$container_autostart_file
+        [[ -f "$autostart_marker" && -f "$container_dir/fluxer.env" ]] || exit 0
+        for (( attempt=0; attempt<40; attempt++ )); do
+          [[ -f "$autostart_marker" ]] || exit 0
+          if compose_available && nas_address_ready "$container_dir/.env"; then break; fi
+          sleep 3
+        done
+        [[ -f "$autostart_marker" ]] || exit 0
+        action=start
+        ;;
+      *)
+        if upgrade_pending; then
+          # Docker restarts containers that ran at a power loss. Stop them under the lock.
+          action=autostart_recovery
+        else
+          [[ -f "$project_dir/.unraid-autostart" && -f "$project_dir/.env" ]] || exit 0
+          for (( attempt=0; attempt<40; attempt++ )); do
+            [[ -f "$project_dir/.unraid-autostart" ]] || exit 0
+            if compose_available && nas_address_ready; then break; fi
+            sleep 3
+          done
+          [[ -f "$project_dir/.unraid-autostart" ]] || exit 0
+          action=start
+        fi
+        ;;
+    esac
     ;;
   check)
     [[ $# == 0 ]] || fail 'Check takes no arguments.'
     ! lock_held || fail 'Another Fluxer operation is in progress. Wait for it to finish.'
+    layout=$(fluxer_layout)
+    refuse_during_move "$layout"
+    if container_layout_active "$layout"; then
+      container_check
+      container_check_config
+      printf '%s\n' 'Fluxer is ready to start.'
+      exit 0
+    fi
     check_upgrade_pending
     [[ -f "$project_dir/.env" ]] || fail 'Configure Fluxer before you start it.'
     check_runtime
@@ -450,7 +620,9 @@ case "$action" in
     ;;
   auto_upgrade_info)
     [[ $# == 0 ]] || fail 'Automatic upgrade details take no arguments.'
-    auto_upgrade_info
+    layout=$(fluxer_layout)
+    refuse_during_move "$layout"
+    auto_upgrade_layout_info "$layout"
     exit 0
     ;;
   action_info)
@@ -458,14 +630,60 @@ case "$action" in
     action_info
     exit 0
     ;;
+  container_info)
+    [[ $# == 0 ]] || fail 'Container details take no arguments.'
+    container_info
+    exit 0
+    ;;
+  move_check)
+    [[ $# == 1 ]] || fail 'The move check needs the data folder.'
+    ! lock_held || fail 'Another Fluxer operation is in progress. Wait for it to finish.'
+    move_check "$1"
+    exit 0
+    ;;
+  setup_token)
+    [[ $# == 0 ]] || fail 'The setup token takes no arguments.'
+    layout=$(fluxer_layout)
+    refuse_during_move "$layout"
+    if container_layout_active "$layout"; then
+      container_setup_token
+      exit 0
+    fi
+    [[ -f "$project_dir/.env" ]] || fail 'Configure Fluxer before you show the setup token.'
+    token=$(env_value FLUXER_SETUP_TOKEN) || token=''
+    [[ -n "$token" ]] || fail 'The Fluxer settings have no setup token.'
+    printf '%s\n' "$token"
+    exit 0
+    ;;
   start|stop)
     # Settings passes a request ID to match the saved result to its request.
-    [[ $# == 0 || ( $# == 1 && "$1" =~ ^[0-9a-f]{32}$ ) ]] || fail "${action^} takes only an optional request ID."
+    [[ $# == 0 || ( $# == 1 && "$1" =~ $request_id_pattern ) ]] || fail "${action^} takes only an optional request ID."
     action_name=$action
     action_request_id=${1:-}
     ;;
-  prepare|upgrade|restore|retention_set|retention_cleanup|auto_upgrade_set|auto_upgrade_run) ;;
-  *) fail 'Use prepare, check, start, stop, status, certificate_check, autostart, action_info, upgrade_info, upgrade, restore_info, restore, retention_info, retention_set, retention_cleanup, auto_upgrade_info, auto_upgrade_set, or auto_upgrade_run.' ;;
+  setup)
+    [[ $# == 3 ]] || fail 'Setup needs the domain, the data folder and the NAS LAN address.'
+    ;;
+  release_upgrade)
+    [[ ( $# == 1 || $# == 2 || $# == 3 ) && ( $# -lt 2 || "$2" =~ $request_id_pattern || ( -z "$2" && $# == 3 ) ) &&
+      ( $# -lt 3 || "$3" == scheduled ) ]] || fail 'The upgrade needs the bundled release and an optional request ID.'
+    ;;
+  backup_now|move_finish|move_undo)
+    [[ $# == 0 || ( $# == 1 && "$1" =~ $request_id_pattern ) ]] || fail "${action^} takes only an optional request ID."
+    ;;
+  backup_restore|move)
+    [[ $# == 1 || ( $# == 2 && "$2" =~ $request_id_pattern ) ]] || fail "${action^} needs one selection and an optional request ID."
+    ;;
+  backup_settings)
+    [[ $# == 3 || $# == 4 ]] || fail 'Backup settings need the schedule, the number of backups to keep, the number of copies to keep and an optional copy folder.'
+    ;;
+  backup_copy_run)
+    [[ $# == 0 || ( $# == 1 && "$1" == scheduled ) ]] || fail 'The backup copy takes only the word scheduled.'
+    # Cron starts it hourly. Leave before the lock, so that the other hours log nothing.
+    if [[ $# == 1 ]] && ! container_backup_copy_due; then exit 0; fi
+    ;;
+  upgrade|restore|retention_set|retention_cleanup|auto_upgrade_set|auto_upgrade_run) ;;
+  *) fail 'Use setup, check, start, stop, status, setup_token, certificate_check, autostart, action_info, container_info, upgrade_info, upgrade, release_upgrade, restore_info, restore, backup_now, backup_settings, backup_restore, backup_copy_run, retention_info, retention_set, retention_cleanup, auto_upgrade_info, auto_upgrade_set, auto_upgrade_run, move_check, move, move_finish, or move_undo.' ;;
 esac
 
 mkdir -p -- "$(dirname -- "$lock_file")"
@@ -474,6 +692,7 @@ exec 9>"$lock_file"
 if ! flock -w 2 9; then
   case "$action" in
     retention_cleanup) retention_log 'Skipped. Another Fluxer operation is in progress.'; exit 0 ;;
+    backup_copy_run) container_backup_copy_skip; exit 0 ;;
     auto_upgrade_run)
       if command -v jq >/dev/null && auto_upgrade_info | jq -e '.enabled' >/dev/null; then
         auto_upgrade_log 'Skipped. Another Fluxer operation is in progress.'
@@ -485,68 +704,34 @@ if ! flock -w 2 9; then
     action_started_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
     write_action_status failed 'Another Fluxer operation is in progress. Wait for it to finish.' 1
   fi
+  refuse_background_request "$@"
   fail 'Another Fluxer operation is in progress. Wait for it to finish.'
 fi
+lock_owned=true
 # A Stop that ran during the lock wait removed the marker. Keep Fluxer stopped.
-if [[ "$action_name" == autostart && "$action" == start && ! -f "$project_dir/.unraid-autostart" ]]; then exit 0; fi
+if [[ "$action_name" == autostart && "$action" == start && ! -f "$autostart_marker" ]]; then exit 0; fi
 if [[ -n "$action_name" ]]; then begin_action; fi
 
 case "$action" in
-  prepare)
-    [[ $# == 3 ]] || fail 'Prepare needs the domain, certificate email, and NAS LAN address.'
-    check_upgrade_pending
-    [[ ! -e "$project_dir/.env" ]] || fail 'Fluxer already has settings. Keep the existing application keys.'
-    [[ -f "$plugin_dir/bundle/setup.sh" ]] || fail 'The deployment bundle is missing. Reinstall the Fluxer plugin.'
-    if [[ "$project_dir" == /mnt/user/appdata/fluxer ]]; then
-      mountpoint -q /mnt/user || fail 'Start the array and user shares before you configure Fluxer.'
-    fi
-    if [[ ! -e "$project_dir" && ! -L "$project_dir" ]]; then
-      mkdir -p -m 700 -- "$project_dir"
-    elif [[ -d "$project_dir" && ! -L "$project_dir" && -z $(ls -A -- "$project_dir") ]]; then
-      # A share or file manager can create the empty folder with open permissions.
-      if ! chown -h -- "$(id -u):$(id -g)" "$project_dir" || ! chmod 700 -- "$project_dir"; then
-        fail 'Cannot make the empty project folder private.'
-      fi
-    fi
-    enter_project_dir
-    cp -R "$plugin_dir/bundle/." .
-    bash setup.sh "$1" "$2" "$3"
-    printf '%s\n' 'Settings saved. The containers remain stopped until you click Start.'
+  setup)
+    container_setup "$@"
     ;;
   start)
-    check_upgrade_pending
-    [[ -f "$project_dir/.env" ]] || fail 'Configure Fluxer before you start it.'
-    check_runtime
-    check_project_ownership
-    enter_project_dir
-    update_managed_ingress
-    # New proxy containers read the saved tokens. Only existing ones need a forced restart.
-    proxy_containers=$(docker compose ps -a -q traefik cloudflared 2>/dev/null) || proxy_containers=''
-    action_step='Docker Compose could not start Fluxer'
-    run_start_script
-    if [[ -f .cloudflare-tokens-changed ]]; then
-      if [[ -n "$proxy_containers" ]]; then
-        action_step='Docker Compose could not apply the new Cloudflare tokens'
-        docker compose up -d --force-recreate traefik cloudflared
-      fi
-      rm -f -- .cloudflare-tokens-changed
+    layout=$(fluxer_layout)
+    refuse_during_move "$layout"
+    if container_layout_active "$layout"; then
+      container_log_label=Start
+      if [[ "$action_name" == autostart ]]; then container_log_label='Automatic start'; fi
+      container_start
+    else
+      classic_start
     fi
-    action_step='Fluxer did not start'
-    : > .unraid-autostart
-    chmod 600 .unraid-autostart
-    action_message='Fluxer start completed. The services can need several minutes to become healthy.'
-    printf '%s\n' "$action_message"
     ;;
   stop)
-    [[ -f "$project_dir/.env" ]] || fail 'Fluxer has no saved settings.'
-    compose_available || fail 'Install Compose Manager Plus to manage this stack.'
-    check_project_ownership
-    cd "$project_dir"
-    rm -f -- .unraid-autostart
-    action_step='Docker Compose could not stop Fluxer'
-    docker compose stop --timeout "$upgrade_stop_timeout"
-    action_message='Fluxer stopped. Its data and settings remain in appdata.'
-    printf '%s\n' "$action_message"
+    layout=$(fluxer_layout)
+    refuse_during_move "$layout"
+    container_log_label=Stop
+    if container_layout_active "$layout"; then container_stop; else classic_stop; fi
     ;;
   autostart_recovery)
     action_message='Recovery is no longer pending. Select Start Fluxer to start it.'
@@ -561,10 +746,16 @@ case "$action" in
     ;;
   upgrade)
     [[ $# == 1 || $# == 2 ]] || fail 'Upgrade needs the expected bundled release.'
+    layout=$(fluxer_layout)
+    refuse_during_move "$layout"
+    ! container_layout_active "$layout" || fail 'Fluxer runs in the single container. Select Upgrade Fluxer in Settings > Fluxer.'
     run_upgrade "$@"
     ;;
   restore)
     [[ $# == 1 || $# == 2 ]] || fail 'Restore needs a backup ID.'
+    layout=$(fluxer_layout)
+    refuse_during_move "$layout"
+    ! container_layout_active "$layout" || fail 'Fluxer runs in the single container. Restore a backup under Backups in Settings > Fluxer.'
     run_restore "$@"
     ;;
   retention_set)
@@ -577,10 +768,36 @@ case "$action" in
     ;;
   auto_upgrade_set)
     [[ $# == 1 ]] || fail 'Automatic upgrade settings need on or off.'
+    refuse_during_move "$(fluxer_layout)"
     auto_upgrade_set "$1"
     ;;
   auto_upgrade_run)
     [[ $# == 0 ]] || fail 'Scheduled upgrades take no arguments.'
+    refuse_during_move "$(fluxer_layout)"
     auto_upgrade_run
+    ;;
+  release_upgrade)
+    container_release_upgrade "$@"
+    ;;
+  backup_now)
+    container_backup_now "$@"
+    ;;
+  backup_settings)
+    container_backup_settings "$@"
+    ;;
+  backup_restore)
+    container_backup_restore "$@"
+    ;;
+  backup_copy_run)
+    container_backup_copy_run
+    ;;
+  move)
+    run_move "$@"
+    ;;
+  move_finish)
+    move_finish "$@"
+    ;;
+  move_undo)
+    move_undo "$@"
     ;;
 esac

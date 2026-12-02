@@ -46,6 +46,7 @@ FIXTURE_FILES = {
     "docs/README.md": b"# Documentation\n\nRead the installation guide.\n",
     "docs/installation.md": b"# Installation\n\nInstall the plugin from Apps.\n",
     "docs/manual-deployment.md": b"# Manual deployment\n\nUse the saved instance settings.\n",
+    "docs/moving.md": b"# Moving\n\nMove to the single container.\n",
     "docs/troubleshooting.md": b"# Troubleshooting\n\nRead the container logs.\n",
     "LICENSE": b"AGPL-3.0-only\n",
     "UPSTREAM.json": b'{"release":"fixture"}\n',
@@ -60,7 +61,15 @@ FIXTURE_FILES = {
     "unraid-plugin/scripts/fluxerctl": b"#!/bin/bash\nexit 0\n",
     "unraid-plugin/event/docker_started": b"#!/bin/bash\nexit 0\n",
     "unraid-plugin/images/fluxer.svg": b'<svg xmlns="http://www.w3.org/2000/svg"/>\n',
+    "unraid-plugin/container/release.json": json.dumps({
+        "release": "2026.1201.184727",
+        "image": "ghcr.io/fluxerapp/fluxer:2026.1201.184727@sha256:" + "a" * 64,
+        "cloudflared": "cloudflare/cloudflared:2026.10.3@sha256:" + "b" * 64,
+        "source_commit": "c" * 40,
+        "checked_on": "2026-12-02",
+    }).encode() + b"\n",
 }
+CONTAINER_RELEASE = "unraid-plugin/container/release.json"
 PRIVATE_RUNTIME_PATHS = (
     ".env", "secrets/cloudflare-dns-token", "secrets/cloudflare-tunnel-token",
     "data/postgres-data/database", "backups/settings.env", "dist/old-release.txt",
@@ -453,6 +462,69 @@ class UnraidPackageTests(unittest.TestCase):
                     self.assertEqual(member.mode, 0o755 if relative.startswith("scripts/") else 0o644)
                     self.assertEqual(archive.extractfile(member).read(), (ROOT / "unraid-plugin" / relative).read_bytes())
 
+    def test_package_contains_the_single_container_bundle(self):
+        output = self.build_repository()
+        archive_path = next(output.glob("fluxer-unraid-*.tar.gz"))
+        with tarfile.open(archive_path, "r:gz") as archive:
+            for relative in (
+                "container/compose.yaml", "container/compose.move.yaml", "container/release.json",
+                "scripts/container.sh", "scripts/move.sh",
+            ):
+                with self.subTest(relative=relative):
+                    member = archive.getmember(str(PREFIX / relative))
+                    self.assertEqual(member.mode, 0o755 if relative.startswith("scripts/") else 0o644)
+                    self.assertEqual(archive.extractfile(member).read(), (ROOT / "unraid-plugin" / relative).read_bytes())
+
+    def test_single_container_images_are_pinned_by_digest(self):
+        release = json.loads((ROOT / "unraid-plugin/container/release.json").read_text())
+        self.assertRegex(release["release"], r"^[0-9]{4}\.[0-9]{3,4}\.[0-9]+$")
+        self.assertRegex(release["image"], rf"^ghcr\.io/fluxerapp/fluxer:{re.escape(release['release'])}@sha256:[0-9a-f]{{64}}$")
+        self.assertRegex(release["cloudflared"], r"^cloudflare/cloudflared:[0-9.]+@sha256:[0-9a-f]{64}$")
+        compose = (ROOT / "unraid-plugin/container/compose.yaml").read_text()
+        self.assertIn("\nname: fluxer-container\n", compose)
+        self.assertIn("    image: ${FLUXER_IMAGE:?", compose)
+        self.assertIn("    image: ${CLOUDFLARED_IMAGE:?", compose)
+
+    def test_build_checks_the_single_container_release(self):
+        valid = json.loads(FIXTURE_FILES[CONTAINER_RELEASE])
+        image = "ghcr.io/fluxerapp/fluxer:2026.1201.184727@sha256:"
+        cloudflared = "cloudflare/cloudflared:2026.10.3@sha256:"
+        cases = (
+            (b'{"release": ', "is not valid JSON"),
+            (b"[]", "must hold a JSON object."),
+            ({key: value for key, value in valid.items() if key != "image"}, "needs image as a string."),
+            ({**valid, "cloudflared": None}, "needs cloudflared as a string."),
+            ({**valid, "release": "2026.12.1"}, "must look like 2026.1201.184727."),
+            ({**valid, "image": "ghcr.io/fluxerapp/fluxer:2026.1201.184727"},
+             "must be ghcr.io/fluxerapp/fluxer:<release>@sha256:<64 hex digits>."),
+            ({**valid, "image": image + "a" * 63}, "must be ghcr.io/fluxerapp/fluxer:<release>@sha256:<64 hex digits>."),
+            ({**valid, "image": "docker.io/fluxerapp/fluxer:2026.1201.184727@sha256:" + "a" * 64},
+             "must be ghcr.io/fluxerapp/fluxer:<release>@sha256:<64 hex digits>."),
+            ({**valid, "image": "ghcr.io/fluxerapp/fluxer:2026.1127.90000@sha256:" + "a" * 64},
+             "The image tag 2026.1127.90000 in unraid-plugin/container/release.json must equal the release 2026.1201.184727."),
+            ({**valid, "cloudflared": "cloudflare/cloudflared:2026.10.3"},
+             "must be cloudflare/cloudflared:<version>@sha256:<64 hex digits>."),
+            ({**valid, "cloudflared": cloudflared + "B" * 64},
+             "must be cloudflare/cloudflared:<version>@sha256:<64 hex digits>."),
+            ({**valid, "source_commit": "219b478"}, "must be the 40 character upstream commit of the release."),
+            ({**valid, "checked_on": "2026-13-02"}, "must be a date such as 2026-12-02."),
+        )
+        for index, (contents, message) in enumerate(cases):
+            with self.subTest(message=message, index=index):
+                self.write_source(CONTAINER_RELEASE, contents if isinstance(contents, bytes) else json.dumps(contents).encode())
+                output = self.base / f"rejected-release-{index}"
+                result = self.build(output)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertTrue(result.stderr.startswith("Build failed: "), result.stderr)
+                self.assertFalse(output.exists())
+        (self.source / CONTAINER_RELEASE).unlink()
+        result = self.build(self.base / "rejected-missing-release")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"Required package file is missing: {CONTAINER_RELEASE}", result.stderr)
+        self.write_source(CONTAINER_RELEASE, FIXTURE_FILES[CONTAINER_RELEASE])
+        self.build_successfully()
+
     def test_archive_bytes_do_not_depend_on_output_folder_or_source_metadata(self):
         first = self.build_successfully()
         for relative in FIXTURE_FILES:
@@ -530,7 +602,10 @@ class UnraidPackageTests(unittest.TestCase):
     def test_maintenance_jobs_append_to_the_private_log(self):
         jobs = [line for line in (ROOT / "unraid-plugin/backup-retention.cron").read_text().splitlines()
                 if line and not line.startswith("#")]
-        self.assertEqual([job.split()[-6] for job in jobs], ["auto_upgrade_run", "retention_cleanup", "certificate_check"])
+        self.assertEqual([job.split(" >> ")[0].split("/fluxerctl ")[1] for job in jobs],
+                         ["auto_upgrade_run", "retention_cleanup", "certificate_check", "backup_copy_run scheduled"])
+        self.assertEqual([job.split()[:5] for job in jobs][-1], ["45", "*", "*", "*", "*"],
+                         "The copy runs hourly and copies once a day, after Fluxer's backup hour in UTC")
         for job in jobs:
             with self.subTest(job=job):
                 self.assertIn(" umask 077; /usr/local/emhttp/plugins/fluxer/scripts/fluxerctl ", job)

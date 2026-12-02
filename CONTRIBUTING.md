@@ -14,7 +14,7 @@ This repository packages an unofficial beta plugin for Unraid 7. Keep changes wi
 
 Add a regression test when a change can affect application keys, persistent data, port bindings, or ownership of an existing Compose project. Documentation changes need accurate links and examples. They do not need new runtime tests.
 
-Keep the official upstream bundle separate from local packaging changes. `UPSTREAM.json` records the upstream release and checksum. Review the upstream changes before you add a guided upgrade. See the [release process](PUBLISHING.md#prepare-a-fluxer-upgrade).
+Keep the official upstream bundle separate from local packaging changes. `UPSTREAM.json` records the classic release and checksum. `unraid-plugin/container/release.json` records the single container release and its image digests. Review the upstream changes before you change either. See the [release process](PUBLISHING.md#prepare-a-fluxer-upgrade) and [Bump the single container release](PUBLISHING.md#bump-the-single-container-release).
 
 ## Required checks
 
@@ -25,19 +25,53 @@ for script in setup.sh set-tokens.sh start.sh unraid-plugin/scripts/* unraid-plu
   bash -n "$script" || exit
 done
 shellcheck setup.sh set-tokens.sh start.sh unraid-plugin/scripts/* unraid-plugin/event/docker_started
+! grep -nE '(^|[;&|{(]|\bthen|\bdo|\belse)[[:space:]]*return[[:space:]]*($|[;&|})#])' \
+  setup.sh set-tokens.sh start.sh unraid-plugin/scripts/* unraid-plugin/event/docker_started
 for file in unraid-plugin/include/*.php tests/*.php; do php -l "$file" || exit; done
 python3 -m unittest discover -s tests -v
 python3 tools/build-unraid-plugin.py
 git diff --check
 ```
 
-ShellCheck reads its settings from `.shellcheckrc`. GitHub installs it with `pipx run --spec shellcheck-py==0.11.0.1 shellcheck`. The test suite takes about a minute. To run four test modules at a time, as GitHub does:
+The `grep` line finds a bare `return`. Bash 5.2 gives a bare `return` in a trap the status from before the trap, so always return an explicit status, such as `return 0`. ShellCheck reads its settings from `.shellcheckrc`. GitHub installs it with `pipx run --spec shellcheck-py==0.11.0.1 shellcheck`. The test suite takes about 10 minutes on one core. To run four test modules at a time, as GitHub does:
 
 ```bash
 cd tests && printf '%s\n' test_*.py | sed 's/\.py$//' | xargs -P 4 -n 1 python3 -m unittest
 ```
 
-The tests run on Linux, like Unraid. Each test module also runs alone, such as `python3 -m unittest tests/test_unraid_restore.py`. The shared fixtures are in `tests/fixtures.py`. The tests point the controller at temporary folders with these variables, which exist only for tests: `FLUXER_PLUGIN_DIR`, `FLUXER_PROJECT_DIR`, `FLUXER_LOCK_FILE`, `FLUXER_STATE_DIR`, `FLUXER_START_TIMEOUT`, `FLUXER_ARRAY_MOUNT`, `FLUXER_MOUNT_ROOT`, and `FLUXER_NOTIFY_SCRIPT`.
+The tests run on Linux, like Unraid. Each test module also runs alone, such as `python3 -m unittest tests/test_unraid_restore.py`. They never use the real Docker. A fake `docker` command on `PATH` records each call and answers from a state file.
+
+| Module | What it covers |
+| --- | --- |
+| `test_unraid_controller.py`, `test_unraid_upgrade.py`, `test_unraid_restore.py`, `test_unraid_retention.py`, `test_unraid_auto_upgrade.py` | The classic layout: Start, Stop, the guided upgrade, restore, backup retention, and scheduled upgrades |
+| `test_container.py` | The single container: the layout, data folder rules, setup, Start and Stop, status, upgrades with rollback, backups, backup copies, restores, and secrets in the log |
+| `test_move.py` | The move check, the move and its rollback, **Finish the move**, and **Undo the move** |
+| `test_redact.py` | The helper that hides secret values in command output |
+| `test_unraid_php.py`, `test_unraid_settings_page.py` | The PHP checks and the Settings page |
+| `test_unraid_package.py`, `test_docs.py` | The package build, the bundled files, the guides, and their links |
+
+The shared fixtures are in `tests/fixtures.py` for the classic layout and in `tests/container_fixtures.py` for the single container and the move. The fake Docker of the single container is plain Python in `container_fixtures.py`. Its docstring lists the scenario keys that make a command fail or report another result.
+
+The tests point the controller at temporary folders with these variables. They exist only for tests. Do not set them on Unraid.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `FLUXER_PLUGIN_DIR` | `/usr/local/emhttp/plugins/fluxer` | The installed plugin files |
+| `FLUXER_PROJECT_DIR` | `/mnt/user/appdata/fluxer` | The classic project folder |
+| `FLUXER_CONTAINER_DIR` | `/mnt/user/appdata/fluxer-container` | The Fluxer folder of the single container |
+| `FLUXER_LOCK_FILE` | `/var/lock/fluxer-unraid.lock` | The lock that lets one operation run at a time |
+| `FLUXER_STATE_DIR` | `/var/local/fluxer-unraid` | The result of the last Start, Stop, or automatic start |
+| `FLUXER_START_TIMEOUT` | `2700` | Seconds that Start may take |
+| `FLUXER_ARRAY_MOUNT` | `/mnt/user` | The folder that shows that the array runs |
+| `FLUXER_MOUNT_ROOT` | `/mnt` | The folder that holds the pools and disks, for space checks and data folder checks |
+| `FLUXER_POOLS_DIR` | `/boot/config/pools` | One `.cfg` file for each pool |
+| `FLUXER_SHARES_DIR` | `/boot/config/shares` | One `.cfg` file for each share, with its mover settings |
+| `FLUXER_TEST_FS_TYPE` | Empty | A file system type, such as `xfs`, that replaces the one `stat -f` reports |
+| `FLUXER_TEST_DATA_OWNER` | `65532:65532` | The owner of the data folder, so that tests run without root |
+| `FLUXER_POLL_INTERVAL` | `5` | Seconds between health checks |
+| `FLUXER_WAIT_LIMIT` | Empty | An upper limit in seconds for every health wait |
+| `FLUXER_NOTIFY_SCRIPT` | Unraid's `notify` script | The command that sends Unraid alerts |
+| `FLUXER_CA_UPDATE_DIR` | `/boot/config/plugins/ca.update.applications` | The settings of CA Docker Auto Update |
 
 The builder uses the version and repository defaults in its source. Record changes under `## Unreleased` at the top of [CHANGELOG.md](CHANGELOG.md). Before a release build or tag, rename that section to `## YYYY.MM.DD.N` and set `DEFAULT_VERSION` in `tools/build-unraid-plugin.py` to the same version. A package test checks that they match. For a release, pass the intended version and repository as described in [PUBLISHING.md](PUBLISHING.md). The GitHub checks must pass for the final commit.
 
@@ -53,9 +87,10 @@ Include these details in [GitHub Issues](https://github.com/mvandenbulcke/fluxer
 
 - Plugin and Unraid versions.
 - Docker Engine and Docker Compose versions, and the installed and bundled Fluxer releases from **Settings > Fluxer**, if known.
-- For an upgrade or restore problem, its status message and whether automatic upgrades are on.
+- Whether Fluxer runs in the single container or as a classic install.
+- For an upgrade, restore, or move problem, its status message and whether automatic upgrades are on.
 - Steps that cause the problem, expected behavior, and actual behavior.
-- The affected service and its health state.
+- The affected container or service and its health state.
 - A short relevant log excerpt after removing secrets and personal details.
 
-Never attach `.env`, token files, setup keys, passwords, complete Compose output, or Docker inspect output. Remove personal email addresses, hostnames, and IP addresses from log excerpts. Package logs can include private values even when the error itself contains no secret.
+Never attach `.env`, `fluxer.env`, `secrets.env`, token files, setup keys, passwords, complete Compose output, or Docker inspect output. Remove personal email addresses, hostnames, and IP addresses from log excerpts. Package logs can include private values even when the error itself contains no secret.

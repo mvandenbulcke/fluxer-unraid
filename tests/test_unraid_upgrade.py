@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import sys
@@ -9,7 +10,16 @@ import unittest
 
 # Lets this module run alone by path, as in python3 -m unittest tests/test_unraid_upgrade.py.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import LIVE_FILES, REPLACED_FILES, SOURCE, TARGET, UnraidUpgradeFixture  # noqa: E402
+from fixtures import DATED, LIVE_FILES, REPLACED_FILES, SECRETS, SOURCE, TARGET, UnraidUpgradeFixture  # noqa: E402
+
+
+# The scheduled upgrade runs only while every service runs. Report the one service of the fake project.
+SERVICES_DOCKER = """#!/bin/sh
+case "$*" in
+  'compose config --services'|'compose ps --status running --services') echo api; exit 0 ;;
+esac
+exec "$(dirname "$0")/docker-base" "$@"
+"""
 
 
 class UnraidUpgradeTests(UnraidUpgradeFixture, unittest.TestCase):
@@ -68,6 +78,9 @@ class UnraidUpgradeTests(UnraidUpgradeFixture, unittest.TestCase):
         self.env["FAKE_PULL_FAIL"] = "1"
         result = self.call("upgrade", TARGET)
         self.assertNotEqual(result.returncode, 0)
+        # The log shows the Docker diagnostic without the token that it repeats.
+        self.assertIn("pull diagnostic includes [hidden]\n", result.stdout)
+        self.assertRegex(result.stdout, rf"\n{DATED}Upgrade: Failed\. Cannot download all images for the bundled release\.\n$")
         self.assertIn("pull", self.upgrade_commands())
         self.assertNotIn("stop", self.upgrade_commands())
         self.assertNotIn("up", self.upgrade_commands())
@@ -151,6 +164,71 @@ class UnraidUpgradeTests(UnraidUpgradeFixture, unittest.TestCase):
         self.assertIn("An upgrade needs recovery.", start.stderr)
         self.call("autostart")
         self.assertEqual(self.upgrade_commands().count("up"), 1)
+
+    def test_manual_upgrade_writes_dated_start_and_end_lines_to_the_log(self):
+        result = self.call("upgrade", TARGET)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        source, target = re.escape(SOURCE), re.escape(TARGET)
+        self.assertRegex(result.stdout, rf"^{DATED}Upgrade: Started\. Upgrading Fluxer {source} to {target}\.\n")
+        self.assertRegex(result.stdout, rf"\n{DATED}Upgrade: Completed\. Upgraded Fluxer {source} to {target}\.\n$")
+        self.assertNotIn("Scheduled upgrade", result.stdout)
+
+        # A refused upgrade also gets a dated result line.
+        result = self.call("upgrade", TARGET)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertRegex(result.stdout, rf"^{DATED}Upgrade: Started\. Upgrading Fluxer {target} to {target}\.\n")
+        self.assertRegex(
+            result.stdout, rf"\n{DATED}Upgrade: Failed\. The installed release is outside this upgrade path\. Use the manual upgrade guide\.\n$")
+
+    def test_upgrade_refused_before_it_saves_a_status_writes_a_failure_line(self):
+        self.env["FAKE_HEALTH_FAIL"] = "1"
+        self.assertNotEqual(self.call("upgrade", TARGET).returncode, 0)
+        status = (self.backups / "status.json").read_bytes()
+        result = self.call("upgrade", TARGET)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertRegex(result.stdout, rf"^{DATED}Upgrade: Started\. Upgrading Fluxer {re.escape(SOURCE)} to {re.escape(TARGET)}\.\n")
+        self.assertRegex(
+            result.stdout, rf"\n{DATED}Upgrade: Failed\. An upgrade needs recovery\. See the upgrade status before you start Fluxer\.\n$")
+        self.assertEqual((self.backups / "status.json").read_bytes(), status, "The recovery status stays as it was")
+
+    def test_docker_output_reaches_the_log_without_secret_values(self):
+        self.env["FAKE_COMPOSE_ECHO"] = "compose echoed " + " ".join(SECRETS)
+        hidden = "compose echoed [hidden] [hidden] [hidden]\n"
+        result = self.call("upgrade", TARGET)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Config writes only its errors, and pull, stop and up write both outputs.
+        self.assertEqual(result.stdout.count(hidden), 8, result.stdout)
+        self.assertNotIn("compose echoed", result.stderr)
+        self.assert_no_secrets(result.stdout, self.backups / "status.json", json.dumps(self.info()))
+
+        # A failed start keeps the Docker output in the log and the controller messages in the status.
+        for name in REPLACED_FILES:
+            (self.project / name).write_bytes(self.original[name])
+        self.env["FAKE_HEALTH_FAIL"] = "1"
+        result = self.call("upgrade", TARGET)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(hidden, result.stdout)
+        self.assertIn("service failed its health check\n", result.stdout)
+        status = json.loads((self.backups / "status.json").read_text())
+        self.assertEqual(status["phase"], "recovery")
+        self.assertNotIn("compose echoed", status["message"])
+        self.assert_no_secrets(result.stdout, self.backups / "status.json", json.dumps(self.info()))
+
+    def test_scheduled_upgrade_logs_docker_output_without_secret_values(self):
+        docker = self.base / "bin" / "docker"
+        docker.rename(docker.with_name("docker-base"))
+        self.write_executable(docker, SERVICES_DOCKER)
+        self.assertEqual(self.call("auto_upgrade_set", "on").returncode, 0)
+        self.env["FAKE_COMPOSE_ECHO"] = "compose echoed " + " ".join(SECRETS)
+        self.env["FAKE_HEALTH_FAIL"] = "1"
+        result = self.call("auto_upgrade_run")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertRegex(result.stdout, rf"^{DATED}Scheduled upgrade: Starting the upgrade to {re.escape(TARGET)}\.\n")
+        self.assertIn("compose echoed [hidden] [hidden] [hidden]\n", result.stdout)
+        self.assertIn("service failed its health check\n", result.stdout)
+        self.assertRegex(result.stdout, rf"\n{DATED}Scheduled upgrade: Failed\. The new release did not start [^\n]+\n$")
+        self.assertNotRegex(result.stdout, r" Upgrade: ")
+        self.assert_no_secrets(result.stdout, self.backups / "status.json", json.dumps(self.info()))
 
     def image_removals(self):
         return [command[3:] for command in self.docker_commands() if command[:3] == ["image", "rm", "--"]]

@@ -1,0 +1,9 @@
+# Managed by the Fluxer plugin for Unraid. Only the move uses this file, next to compose.yaml.
+# It lets the new container reach the old containers on their network for fluxerd import.
+services:
+  fluxer:
+    networks: [default, old]
+networks:
+  old:
+    name: fluxer_fluxer
+    external: true

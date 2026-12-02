@@ -10,6 +10,7 @@ import unittest
 # Lets this module run alone by path, as in python3 -m unittest tests/test_unraid_auto_upgrade.py.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixtures import SOURCE, TARGET, UnraidUpgradeFixture  # noqa: E402
+from container_fixtures import BUNDLED, BUNDLED_IMAGE, ContainerFixture, OLD_RELEASE, TUNNEL_TOKEN  # noqa: E402
 
 
 AUTO_DOCKER = '''#!/usr/bin/env python3
@@ -286,6 +287,142 @@ class UnraidAutomaticUpgradeTests(UnraidUpgradeFixture, unittest.TestCase):
 
         self.success("upgrade", TARGET)
         self.assertEqual(self.info()["installed"], TARGET)
+
+
+class ContainerAutomaticUpgradeTests(ContainerFixture, unittest.TestCase):
+    """The single container keeps its own setting and upgrades to the bundled release once."""
+
+    def setUp(self):
+        super().setUp()
+        # Fluxer runs an earlier release, as after a plugin update.
+        self.start_with_an_earlier_plugin()
+        self.clear_docker_log()
+
+    def auto_info(self):
+        return json.loads(self.success("auto_upgrade_info").stdout)
+
+    def enable(self):
+        self.assertEqual(json.loads(self.success("auto_upgrade_set", "on").stdout), {"enabled": True, "last_attempt": None})
+
+    def installed(self):
+        return self.info()["release"]["installed"]
+
+    def assert_skipped(self, reason):
+        result = self.success("auto_upgrade_run")
+        self.assertRegex(result.stdout, rf"^{DATED}Skipped {re.escape(BUNDLED)}. {re.escape(reason)}[^\n]*\n$")
+        self.assertEqual(self.events("pull"), [])
+        self.assertEqual(self.auto_info(), {"enabled": True, "last_attempt": None}, "A skipped run keeps the attempt")
+        self.assertEqual(self.installed(), OLD_RELEASE)
+
+    def test_defaults_to_off_and_keeps_the_setting_in_the_container_folder(self):
+        self.assertEqual(self.auto_info(), {"enabled": False, "last_attempt": None})
+        self.assertEqual(self.success("auto_upgrade_run").stdout, "")
+        self.assertEqual(self.events("pull"), [])
+        self.enable()
+        path = self.container / ".unraid/auto-upgrade.json"
+        self.assertEqual(json.loads(path.read_text()), {"enabled": True, "last_attempt": None})
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(self.project.with_name("fluxer-upgrades").exists(), "The classic setting stays untouched")
+        self.assertEqual(self.info()["auto_upgrade"], {"enabled": True, "last_attempt": None})
+        self.failure("auto_upgrade_set", "sometimes", message="Use on or off to set automatic upgrades.")
+        self.success("auto_upgrade_set", "off")
+        self.assertEqual(self.auto_info(), {"enabled": False, "last_attempt": None})
+        path.write_text("not json")
+        self.assertEqual(self.auto_info(), {"enabled": False, "last_attempt": None})
+
+    def test_enabled_run_upgrades_once_to_the_bundled_release(self):
+        self.enable()
+        result = self.success("auto_upgrade_run")
+        self.assertRegex(result.stdout, rf"^{DATED}Starting the upgrade to {re.escape(BUNDLED)}.\n")
+        self.assertRegex(result.stdout, rf"\n{DATED}Completed. Fluxer upgraded to {re.escape(BUNDLED)}.\n$")
+        self.assertEqual([event["image"] for event in self.events("pull")][:1], [BUNDLED_IMAGE])
+        self.assertEqual(self.installed(), BUNDLED)
+        self.assertEqual(self.auto_info(), {"enabled": True, "last_attempt": BUNDLED})
+        operation = self.operation_file()
+        self.assertEqual((operation["operation"], operation["state"], operation["request_id"]), ("upgrade", "completed", None))
+        self.assertEqual(self.notifications(), [])
+        self.clear_docker_log()
+        self.assertEqual(self.success("auto_upgrade_run").stdout, "", "The installed release is current")
+        self.assertEqual(self.events("pull"), [])
+
+    def test_failed_scheduled_upgrade_alerts_once_and_is_not_retried(self):
+        self.enable()
+        self.scenario(health={BUNDLED_IMAGE: "unhealthy"})
+        result = self.call("auto_upgrade_run")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertRegex(result.stdout, rf"\n{DATED}Failed. Fluxer {re.escape(BUNDLED)} did not become healthy.")
+        self.assertEqual(self.installed(), OLD_RELEASE)
+        self.assertEqual(self.auto_info(), {"enabled": True, "last_attempt": BUNDLED})
+        alerts = self.notifications()
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0][alerts[0].index("-s") + 1], "Fluxer scheduled upgrade failed")
+        self.clear_docker_log()
+        self.assertEqual(self.success("auto_upgrade_run").stdout, "")
+        self.assertEqual(self.events("pull"), [])
+        self.scenario(health={})
+        self.success("release_upgrade", BUNDLED)
+        self.assertEqual(self.installed(), BUNDLED, "A manual upgrade still works")
+
+    def test_runs_that_cannot_upgrade_are_skipped_without_using_the_attempt(self):
+        self.enable()
+        self.success("stop")
+        self.clear_docker_log()
+        self.assert_skipped("Fluxer is stopped.")
+        self.success("start")
+        self.clear_docker_log()
+        token = self.container / "secrets/cloudflare-tunnel-token"
+        token.write_text("")
+        self.assert_skipped("Save the Cloudflare Tunnel token before you start Fluxer.")
+        token.write_text(TUNNEL_TOKEN)
+        (self.container / "fluxer.env").chmod(0o644)
+        self.assert_skipped("Other users can read or change files in the Fluxer folder. Fix the permissions in the "
+                            "Unraid terminal with this command, then retry: " + self.fix_command())
+        (self.container / "fluxer.env").chmod(0o600)
+        self.scenario(config_patch={"services": {"fluxer": {"container_name": "chat"}}})
+        self.assert_skipped(f"Docker Compose must mount the data folder {self.data} at /var/lib/fluxer")
+        self.scenario(config_patch={})
+        self.set_container("fluxer", status="exited")
+        self.assert_skipped("Fluxer is not running.")
+
+    def fix_command(self):
+        result = self.failure("check")
+        return result.stderr.split("then retry: ", 1)[1].strip()
+
+    def test_lock_conflict_logs_one_line(self):
+        self.enable()
+        lock = open(self.env["FLUXER_LOCK_FILE"], "a")
+        self.addCleanup(lock.close)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        result = self.success("auto_upgrade_run")
+        self.assertRegex(result.stdout, rf"^{DATED}Skipped. Another Fluxer operation is in progress.\n$")
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        self.assertEqual(self.auto_info(), {"enabled": True, "last_attempt": None})
+
+    def test_scheduled_upgrade_stops_when_fluxer_stops_during_the_download(self):
+        self.enable()
+        self.scenario(stop_after_pull=True)
+        result = self.call("auto_upgrade_run")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Fluxer stopped while the scheduled upgrade downloaded the images.", result.stderr)
+        self.assertEqual(self.events("start"), [])
+        self.assertEqual(self.installed(), OLD_RELEASE)
+        self.assertFalse((self.container / ".env.previous").exists())
+        self.assertEqual(self.auto_info(), {"enabled": True, "last_attempt": BUNDLED})
+
+    def test_moved_layout_uses_the_container_setting_and_a_move_blocks_changes(self):
+        self.project.mkdir(parents=True, mode=0o700)
+        (self.project / ".env").write_text("FLUXER_DOMAIN=chat.example.com\n")
+        self.write_state_file("move.json", {"state": "moved", "moved_at": "2026-12-02T08:00:00Z"})
+        self.enable()
+        self.assertTrue(json.loads((self.container / ".unraid/auto-upgrade.json").read_text())["enabled"])
+        self.success("auto_upgrade_run")
+        self.assertEqual(self.installed(), BUNDLED)
+        self.write_state_file("move.json", {"state": "running"})
+        for args in (("auto_upgrade_info",), ("auto_upgrade_set", "off"), ("auto_upgrade_run",)):
+            with self.subTest(action=args[0]):
+                self.failure(*args, message="The move stopped before it finished.")
+        self.write_state_file("move.json", {"state": "undone"})
+        self.assertEqual(self.auto_info(), {"enabled": False, "last_attempt": None}, "Classic reads its own setting")
 
 
 if __name__ == "__main__":

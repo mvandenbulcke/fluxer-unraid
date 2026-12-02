@@ -5,7 +5,13 @@
 # notify_failure, env_value, check_runtime, check_project_ownership, project_real_path,
 # project_privacy_error, enter_project_dir, check_project_dir_entered and managed_ingress_known.
 # Unraid runs only the Linux branch of each $OSTYPE check. The other branches are untested.
+# The upgrade and restore write their dated lines and the Docker Compose output to standard output,
+# which Settings and the daily job append to /var/log/fluxer-unraid.log.
 # shellcheck disable=SC2154
+
+# fluxerctl can source redact.sh itself, so load it only once.
+# shellcheck source=redact.sh
+declare -F redact_output >/dev/null || source "$(dirname -- "${BASH_SOURCE[0]}")/redact.sh"
 
 upgrade_dir="$project_dir-upgrades"
 upgrade_pending_file="$upgrade_dir/pending"
@@ -21,6 +27,23 @@ upgrade_wait_timeout=600
 upgrade_stop_timeout=60
 upgrade_containers_warning='Some Fluxer containers may still run. Stop them in the Docker tab.'
 upgrade_mount_root=${FLUXER_MOUNT_ROOT:-/mnt}
+
+# Writes a dated line to the log, such as: 2026-12-02 03:00:00 Upgrade: Started.
+# Usage: upgrade_log LABEL MESSAGE
+upgrade_log() { printf '%s %s: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" "$2"; }
+
+# Copies command output to the log without the secret values of the given project folders: the
+# settings in .env and every file in secrets/. Missing folders and files are skipped.
+# Usage: some_command 2>&1 | upgrade_redact FOLDER...
+upgrade_redact() {
+  local folder
+  local -a files=()
+  for folder in "$@"; do
+    [[ -n "$folder" ]] || continue
+    files+=("$folder/.env" "$folder"/secrets/*)
+  done
+  redact_output "${files[@]}"
+}
 
 upgrade_pending() { [[ -e "$upgrade_pending_file" || -L "$upgrade_pending_file" ]]; }
 # The recovery marker names the operation that last changed the project. Older versions left it empty.
@@ -449,6 +472,26 @@ upgrade_fail() {
   fail "$1"
 }
 
+# Writes the dated failure line. The scheduled upgrade keeps its own label and sends an alert.
+upgrade_log_failure() {
+  if [[ "$upgrade_scheduled" == true ]]; then
+    auto_upgrade_log "Failed. $upgrade_failure"
+    notify_failure 'Fluxer scheduled upgrade failed' "$upgrade_failure"
+  else
+    upgrade_log Upgrade "Failed. $upgrade_failure"
+  fi
+  return 0
+}
+
+# Until the upgrade can save its status, a refusal writes only the failure line.
+upgrade_early_exit() {
+  local code=$1
+  trap - EXIT
+  set +e
+  if (( code != 0 )); then upgrade_log_failure; fi
+  exit "$code"
+}
+
 cleanup_upgrade() {
   local code=$1 running
   trap - EXIT
@@ -456,7 +499,7 @@ cleanup_upgrade() {
   if (( code != 0 )); then
     if [[ "$upgrade_files_started" == true ]]; then
       upgrade_failure="$upgrade_failure Restore the matching backup before starting Fluxer."
-      if [[ "$upgrade_launch_started" == true ]] && { ! docker compose stop --timeout "$upgrade_stop_timeout" >/dev/null 2>&1 ||
+      if [[ "$upgrade_launch_started" == true ]] && { ! docker compose stop --timeout "$upgrade_stop_timeout" 2>&1 | upgrade_redact . ||
         ! running=$(docker ps --filter label=com.docker.compose.project=fluxer --format '{{.ID}}' 2>/dev/null) ||
         [[ -n "$running" ]]; }; then
         upgrade_failure="$upgrade_failure $upgrade_containers_warning"
@@ -473,10 +516,7 @@ cleanup_upgrade() {
     if [[ -n "${upgrade_target:-}" && "${upgrade_target:-}" == "$upgrade_expected" ]]; then
       auto_upgrade_record_attempt "$upgrade_target"
     fi
-    if [[ "$upgrade_scheduled" == true ]]; then
-      auto_upgrade_log "Failed. $upgrade_failure"
-      notify_failure 'Fluxer scheduled upgrade failed' "$upgrade_failure"
-    fi
+    upgrade_log_failure
   fi
   if [[ -n "$upgrade_stage" ]]; then rm -rf -- "$upgrade_stage"; fi
   if [[ -n "$upgrade_backup_dir" && -z "$upgrade_backup" ]]; then rm -rf -- "$upgrade_backup_dir"; fi
@@ -553,6 +593,15 @@ run_upgrade() {
   if [[ "${3:-}" == scheduled ]]; then upgrade_scheduled=true; fi
   valid_release "$expected" || fail 'Select a valid bundled Fluxer release.'
   [[ -z "$upgrade_request_id" || "$upgrade_request_id" =~ ^[0-9a-f]{32}$ ]] || fail 'The upgrade request ID is invalid.'
+  upgrade_failure='The upgrade stopped because an operation failed.'
+  # The scheduled upgrade writes its own start line before it calls this function.
+  if [[ "$upgrade_scheduled" == false ]]; then
+    installed=$(release_version "$project_dir/UPSTREAM.json") || installed=''
+    upgrade_log Upgrade "Started. Upgrading Fluxer ${installed:+$installed }to $expected."
+  fi
+  trap 'upgrade_early_exit "$?"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' HUP TERM
   command -v jq >/dev/null || fail 'The upgrade requires jq.'
   [[ -f "$project_dir/.env" ]] || fail 'Configure Fluxer before you upgrade it.'
   check_upgrade_pending
@@ -565,15 +614,12 @@ run_upgrade() {
   upgrade_backup_dir=''
   upgrade_stage=''
   upgrade_old_images=''
-  upgrade_failure='The upgrade stopped because an operation failed.'
   upgrade_phase=checking
   upgrade_created_pending=false
   upgrade_stop_started=false
   upgrade_files_started=false
   upgrade_launch_started=false
   trap 'cleanup_upgrade "$?"' EXIT
-  trap 'exit 130' INT
-  trap 'exit 143' HUP TERM
   write_upgrade_status running checking 'Checking the bundled release and project files.'
   remove_interrupted_copies
   read_upgrade_manifest || upgrade_fail 'The plugin does not have a valid upgrade manifest.'
@@ -611,9 +657,10 @@ run_upgrade() {
       upgrade_fail 'A staged release file does not match the upgrade manifest. Refresh the upgrade details.'
   done
   for path in "${upgrade_compose_files[@]}"; do candidate_args+=(-f "$upgrade_stage/$path"); done
-  docker compose config --format json > "$upgrade_stage/current.json" 2>/dev/null ||
+  # The configuration holds every setting, so only the error output reaches the log.
+  { docker compose config --format json 2>&1 >&3 3>&- | upgrade_redact .; } 3> "$upgrade_stage/current.json" ||
     upgrade_fail 'The current Compose configuration failed validation.'
-  docker compose "${candidate_args[@]}" config --format json > "$upgrade_stage/candidate.json" 2>/dev/null ||
+  { docker compose "${candidate_args[@]}" config --format json 2>&1 >&3 3>&- | upgrade_redact .; } 3> "$upgrade_stage/candidate.json" ||
     upgrade_fail 'The bundled Compose configuration failed validation with the saved settings.'
   check_local_upgrade_storage "$upgrade_stage/current.json"
   check_local_upgrade_storage "$upgrade_stage/candidate.json"
@@ -631,7 +678,8 @@ run_upgrade() {
     upgrade_old_images=''
 
   write_upgrade_status running pulling 'Downloading the bundled images. The current stack can still run.'
-  docker compose "${candidate_args[@]}" pull --policy missing >/dev/null 2>&1 ||
+  # Without --quiet, Compose writes a line for each download step of each image.
+  docker compose "${candidate_args[@]}" pull --policy missing --quiet 2>&1 | upgrade_redact . ||
     upgrade_fail 'Cannot download all images for the bundled release.'
   error=$(upgrade_file_error)
   [[ -z "$error" ]] || upgrade_fail "$error"
@@ -644,7 +692,7 @@ run_upgrade() {
   write_upgrade_status running stopping 'Stopping Fluxer for a consistent backup.'
   check_project_dir_entered
   upgrade_stop_started=true
-  docker compose stop --timeout "$upgrade_stop_timeout" >/dev/null 2>&1 ||
+  docker compose stop --timeout "$upgrade_stop_timeout" 2>&1 | upgrade_redact . ||
     upgrade_fail 'Cannot stop all Fluxer services for the backup.'
   running=$(docker ps --filter label=com.docker.compose.project=fluxer --format '{{.ID}}' 2>/dev/null) ||
     upgrade_fail 'Cannot check if the Fluxer stack stopped.'
@@ -683,7 +731,7 @@ run_upgrade() {
   sync_upgrade_storage "$project_dir" "$upgrade_dir"
   check_project_dir_entered
   upgrade_launch_started=true
-  docker compose up -d --pull never --wait --wait-timeout "$upgrade_wait_timeout" >/dev/null 2>&1 ||
+  docker compose up -d --pull never --wait --wait-timeout "$upgrade_wait_timeout" 2>&1 | upgrade_redact . ||
     upgrade_fail 'The new release did not start and pass its container health checks.'
   : > .unraid-autostart
   chmod 600 .unraid-autostart
@@ -694,6 +742,9 @@ run_upgrade() {
   sync >/dev/null 2>&1 || true
   # A restore of an older backup downloads its images again.
   remove_previous_images
-  printf '%s\n' 'The Fluxer upgrade completed.'
-  if [[ "$upgrade_scheduled" == true ]]; then auto_upgrade_log "Completed the upgrade to $upgrade_target."; fi
+  if [[ "$upgrade_scheduled" == true ]]; then
+    auto_upgrade_log "Completed the upgrade to $upgrade_target."
+  else
+    upgrade_log Upgrade "Completed. Upgraded Fluxer $installed to $upgrade_target."
+  fi
 }

@@ -1,7 +1,7 @@
 #!/bin/bash
 # fluxerctl sources this library after upgrade.sh, which sets upgrade_dir and the upgrade helpers.
-# From fluxerctl: project_dir, lock_file, fail (which also sets upgrade_failure), env_value,
-# check_runtime, check_project_ownership and project_real_path.
+# From fluxerctl: project_dir, lock_file, state_dir and action_status_file (the last Start or Stop result),
+# fail (which also sets upgrade_failure), env_value, check_runtime, check_project_ownership and project_real_path.
 # Unraid runs only the Linux branch of each $OSTYPE check. The other branches are untested.
 # shellcheck disable=SC2154
 
@@ -147,6 +147,30 @@ restore_preserved_records() {
   done
 }
 
+# Prints when the restore saved its result, in seconds since 1970. Status files from earlier
+# plugin versions have no finished_at. The restore writes its result last, so their file time is used.
+restore_finished_time() {
+  local stamp
+  if stamp=$(jq -er '.finished_at | strings | fromdateiso8601 | floor' <<< "$1" 2>/dev/null); then
+    printf '%s\n' "$stamp"
+    return 0
+  fi
+  restore_path_timestamp "$restore_status_file"
+}
+
+# Succeeds when a Start or Stop finished after the restore saved its result. fluxerctl saves the
+# last Start or Stop result in action.json in its state folder.
+restore_result_replaced() {
+  local finished folder=${state_dir:-/var/local/fluxer-unraid}
+  local action_file=${action_status_file:-$folder/action.json}
+  finished=$(restore_finished_time "$1") || return 1
+  [[ "$finished" =~ ^[0-9]+$ ]] || return 1
+  retention_private_directory "$folder" && retention_private_file "$action_file" || return 1
+  jq -e --argjson finished "$finished" '
+    select(type == "object" and (.action == "start" or .action == "stop" or .action == "autostart") and .state != "running") |
+    .finished_at | strings | fromdateiso8601 > $finished' "$action_file" >/dev/null 2>&1
+}
+
 restore_info() {
   local previous state phase message backups preserved rename_error marker directory available=false locked=false
   if ! command -v jq >/dev/null; then
@@ -185,6 +209,12 @@ restore_info() {
   else
     rename_error=$(restore_rename_error)
     if [[ -z "$rename_error" ]] && jq -e 'any(.[]; .available)' <<< "$backups" >/dev/null; then available=true; fi
+    if [[ "$state" == completed ]] && restore_result_replaced "$previous"; then
+      # Settings shows the later Start or Stop result. The restore card shows the backups again.
+      state=''
+      phase=''
+      message=''
+    fi
     if [[ "$state" == running ]] && upgrade_pending && [[ $(jq -r '.operation // ""' <<< "$marker") == upgrade ]]; then
       # The restore takes over the recovery marker before it changes the project.
       state=failed
@@ -236,14 +266,19 @@ restore_info() {
 }
 
 write_restore_status() {
-  local status_tmp
-  if [[ "$1" == running ]]; then restore_phase=$2; fi
+  local status_tmp finished=''
+  if [[ "$1" == running ]]; then
+    restore_phase=$2
+  else
+    finished=$(date -u '+%Y-%m-%dT%H:%M:%SZ') || finished=''
+  fi
   status_tmp=$(mktemp "$upgrade_dir/.restore-status-XXXXXX") || return 1
   if ! jq -n --arg state "$1" --arg phase "$2" --arg message "$3" --arg selected_id "$restore_id" \
-    --arg preserved "$restore_preserved" --arg request_id "$restore_request_id" '
+    --arg preserved "$restore_preserved" --arg request_id "$restore_request_id" --arg finished_at "$finished" '
     {state: $state, phase: $phase, message: $message, selected_id: $selected_id,
      preserved: ($preserved | select(length > 0) // null),
-     request_id: ($request_id | select(length > 0) // null)}' > "$status_tmp" ||
+     request_id: ($request_id | select(length > 0) // null),
+     finished_at: ($finished_at | select(length > 0) // null)}' > "$status_tmp" ||
     ! mv -f -- "$status_tmp" "$restore_status_file"; then
     rm -f -- "$status_tmp"
     return 1
@@ -310,11 +345,14 @@ cleanup_restore() {
       fi
       if upgrade_pending && [[ $(upgrade_pending_owner) == restore ]]; then
         # An earlier restore changed the project, and it still needs recovery.
-        write_restore_status failed recovery "$upgrade_failure The project still needs recovery. Retry the restore with a complete backup."
+        message="$upgrade_failure The project still needs recovery. Retry the restore with a complete backup."
+        write_restore_status failed recovery "$message"
       else
-        write_restore_status failed "$restore_phase" "$upgrade_failure"
+        message=$upgrade_failure
+        write_restore_status failed "$restore_phase" "$message"
       fi
     fi
+    upgrade_log Restore "Failed. $message"
   fi
   if [[ -n "$restore_stage" ]]; then rm -rf -- "$restore_stage"; fi
   if [[ -n "$restore_displaced" && ! -e "$restore_displaced/project" ]]; then
@@ -371,13 +409,36 @@ check_staged_restore() {
   done
 }
 
+# Copies command output to the log without the secret values of the live, staged and preserved projects.
+# A restore can bring back older tokens and passwords, so it hides the values of every copy.
+restore_redact() {
+  upgrade_redact "$project_dir" "${restore_stage:+$restore_stage/project}" "${restore_preserved:-}"
+}
+
+# Until the restore can save its status, a refusal writes only the failure line.
+restore_early_exit() {
+  local code=$1
+  trap - EXIT
+  set +e
+  if (( code != 0 )); then upgrade_log Restore "Failed. $upgrade_failure"; fi
+  exit "$code"
+}
+
 run_restore() {
-  local backup stage path error marker
+  local backup stage path error marker release
   local candidate_args=(--project-directory "$project_dir")
   restore_id=$1
   restore_request_id=${2:-}
+  restore_stage=''
+  restore_preserved=''
   valid_restore_id "$restore_id" || fail 'Select a valid Fluxer backup ID.'
   [[ -z "$restore_request_id" || "$restore_request_id" =~ ^[0-9a-f]{32}$ ]] || fail 'The restore request ID is invalid.'
+  upgrade_failure='The restore stopped because an operation failed.'
+  release=$(release_version "$upgrade_dir/$restore_id/project/UPSTREAM.json") || release=''
+  upgrade_log Restore "Started. Restoring the backup $restore_id${release:+ with Fluxer $release}."
+  trap 'restore_early_exit "$?"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' HUP TERM
   command -v jq >/dev/null || fail 'Restore requires jq.'
   upgrade_dir_is_private || fail 'The backup directory must belong to the administrator and use mode 700.'
   [[ ! -L "$restore_status_file" && ( ! -e "$restore_status_file" || -f "$restore_status_file" ) ]] ||
@@ -387,19 +448,14 @@ run_restore() {
   if upgrade_pending; then
     [[ -f "$upgrade_pending_file" && ! -L "$upgrade_pending_file" ]] || fail 'The recovery marker must be a regular file.'
   fi
-  restore_stage=''
   restore_displaced=''
-  restore_preserved=''
   restore_previous_marker=''
   restore_created_pending=false
   restore_stop_started=false
   restore_swap_started=false
   restore_launch_started=false
   restore_phase=checking
-  upgrade_failure='The restore stopped because an operation failed.'
   trap 'cleanup_restore "$?"' EXIT
-  trap 'exit 130' INT
-  trap 'exit 143' HUP TERM
   write_restore_status running checking 'Checking the selected backup.'
   backup=$(restore_backup_project "$restore_id") || upgrade_fail 'The selected backup is missing or does not have safe permissions.'
   error=$(restore_address_error "$backup" "$(restore_nas_addresses)")
@@ -421,12 +477,14 @@ run_restore() {
   fi
   candidate_args+=(--env-file "$stage/.env")
   for path in "${upgrade_compose_files[@]}"; do candidate_args+=(-f "$stage/$path"); done
-  docker compose "${candidate_args[@]}" config --format json > "$restore_stage/candidate.json" 2>/dev/null ||
+  # The configuration holds every setting, so only the error output reaches the log.
+  { docker compose "${candidate_args[@]}" config --format json 2>&1 >&3 3>&- | restore_redact; } 3> "$restore_stage/candidate.json" ||
     upgrade_fail 'The selected backup failed Compose validation.'
   check_local_upgrade_storage "$restore_stage/candidate.json" "$stage"
 
   write_restore_status running pulling 'Downloading any missing images for the selected backup.'
-  docker compose "${candidate_args[@]}" pull --policy missing >/dev/null 2>&1 ||
+  # Without --quiet, Compose writes a line for each download step of each image.
+  docker compose "${candidate_args[@]}" pull --policy missing --quiet 2>&1 | restore_redact ||
     upgrade_fail 'Cannot download the images for the selected backup.'
   for path in .env UPSTREAM.json "${upgrade_compose_files[@]}" Caddyfile secrets/cloudflare-dns-token secrets/cloudflare-tunnel-token; do
     cmp -s -- "$backup/$path" "$stage/$path" || upgrade_fail 'The selected backup changed during staging. Retry the restore.'
@@ -479,12 +537,12 @@ run_restore() {
   write_restore_status running starting 'Starting the restored release and waiting for container health checks.'
   sync_upgrade_storage "$project_dir" "$upgrade_dir"
   cd -- "$project_dir" || upgrade_fail 'Cannot open the project folder.'
-  docker compose config --format json > "$restore_stage/live.json" 2>/dev/null ||
+  { docker compose config --format json 2>&1 >&3 3>&- | restore_redact; } 3> "$restore_stage/live.json" ||
     upgrade_fail 'The restored project failed Compose validation before startup.'
   jq -es '.[0] == .[1]' "$restore_stage/candidate.json" "$restore_stage/live.json" >/dev/null 2>&1 ||
     upgrade_fail 'The live Compose configuration differs from the checked backup configuration.'
   restore_launch_started=true
-  docker compose up -d --pull never --wait --wait-timeout "$upgrade_wait_timeout" --force-recreate >/dev/null 2>&1 ||
+  docker compose up -d --pull never --wait --wait-timeout "$upgrade_wait_timeout" --force-recreate 2>&1 | restore_redact ||
     upgrade_fail 'The restored release did not start and pass its container health checks.'
   : > .unraid-autostart
   chmod 600 .unraid-autostart
@@ -493,5 +551,6 @@ run_restore() {
   sync_upgrade_storage "$project_dir" "$upgrade_dir"
   rm -f -- "$upgrade_pending_file"
   sync >/dev/null 2>&1 || true
-  printf '%s\n' 'The Fluxer restore completed.'
+  release=$(release_version UPSTREAM.json) || release=''
+  upgrade_log Restore "Completed. Restored the backup $restore_id${release:+ with Fluxer $release}."
 }

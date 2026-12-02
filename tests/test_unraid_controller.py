@@ -110,6 +110,7 @@ esac
             PATH=str(fakebin) + os.pathsep + self.env["PATH"],
             FLUXER_PLUGIN_DIR=str(self.plugin),
             FLUXER_PROJECT_DIR=str(self.project),
+            FLUXER_CONTAINER_DIR=str(self.base / "appdata/fluxer-container"),
             FLUXER_LOCK_FILE=str(self.base / "fluxer.lock"),
             FLUXER_STATE_DIR=str(self.base / "state"),
             FLUXER_CA_UPDATE_DIR=str(self.base / "ca.update.applications"),
@@ -122,8 +123,17 @@ esac
             env=self.env, text=True, capture_output=True, timeout=20,
         )
 
+    def setup_project(self, address="192.168.1.10", project=None):
+        """Configure a classic project as the removed prepare action did: copy the bundle, then run setup.sh."""
+        script = 'umask 077; mkdir -p -m 700 -- "$1" && cp -R -- "$2/bundle/." "$1" && cd -- "$1" && bash setup.sh "$3" "$4" "$5"'
+        return subprocess.run(
+            ["bash", "-c", script, "bash", str(project or self.project), str(self.plugin), "chat.example.com",
+             "admin@example.com", address],
+            env=self.env, text=True, capture_output=True, timeout=60,
+        )
+
     def prepare(self):
-        result = self.call("prepare", "chat.example.com", "admin@example.com", "192.168.1.10")
+        result = self.setup_project()
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def tokens(self):
@@ -148,12 +158,19 @@ esac
         fcntl.flock(lock, fcntl.LOCK_EX)
         return lock
 
-    def test_prepare_preserves_existing_keys(self):
+    def test_prepare_is_removed_and_keeps_existing_settings(self):
+        # New instances use the single container. Its setup action refuses an existing classic project.
         self.prepare()
         original = (self.project / ".env").read_bytes()
-        self.assertNotEqual(self.call("prepare", "other.example.com", "admin@example.com", "192.168.1.10").returncode, 0)
+        result = self.call("prepare", "other.example.com", "admin@example.com", "192.168.1.10")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Use setup, check, start", result.stderr)
+        result = self.call("setup", "other.example.com", str(self.base / "mnt/nand/fluxer-data"), "192.168.1.10")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Fluxer already has settings.", result.stderr)
         self.assertEqual((self.project / ".env").read_bytes(), original)
         self.assertEqual((self.project / ".env").stat().st_mode & 0o777, 0o600)
+        self.assertFalse((self.base / "appdata/fluxer-container").exists())
 
     def test_start_rejects_an_address_outside_this_nas(self):
         self.prepare()
@@ -162,19 +179,19 @@ esac
         self.assertNotEqual(self.call("start").returncode, 0)
         self.assertNotIn("compose up", self.docker_log())
 
-    def test_prepare_rejects_nonprivate_or_invalid_addresses(self):
+    def test_setup_rejects_nonprivate_or_invalid_addresses(self):
         for address in ("203.0.113.10", "127.0.0.1", "169.254.1.2", "0.0.0.0", "255.255.255.255", "192.168.001.10", "192.168.1.256"):
             with self.subTest(address=address):
-                self.assertNotEqual(self.call("prepare", "chat.example.com", "admin@example.com", address).returncode, 0)
+                self.assertNotEqual(self.setup_project(address).returncode, 0)
                 self.assertFalse((self.project / ".env").exists())
 
-    def test_prepare_supports_private_network_addresses(self):
+    def test_setup_supports_private_network_addresses(self):
         for index, address in enumerate(("10.20.30.40", "172.16.20.30", "192.168.1.10", "100.64.2.3")):
             with self.subTest(address=address):
-                self.env["FLUXER_PROJECT_DIR"] = str(self.base / f"network-{index}")
-                result = self.call("prepare", "chat.example.com", "admin@example.com", address)
+                project = self.base / f"network-{index}"
+                result = self.setup_project(address, project)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn(f"FLUXER_NAS_IP='{address}'", (Path(self.env["FLUXER_PROJECT_DIR"]) / ".env").read_text())
+                self.assertIn(f"FLUXER_NAS_IP='{address}'", (project / ".env").read_text())
 
     def test_start_rejects_old_compose(self):
         self.prepare()
@@ -665,41 +682,13 @@ esac
         self.assertEqual(victim.stat().st_mode & 0o777, 0o644)
         self.assertNotIn("compose up", self.docker_log())
 
-    def test_prepare_rejects_existing_folder_writable_by_others(self):
-        self.project.mkdir(parents=True)
-        planted = self.project / "start.sh"
-        planted.write_text("#!/bin/bash\necho planted\n")
-        self.project.chmod(0o777)
-        result = self.call("prepare", "chat.example.com", "admin@example.com", "192.168.1.10")
-        self.assertNotEqual(result.returncode, 0)
-        self.fix_command(result.stderr)
-        self.assertFalse((self.project / ".env").exists())
-        self.assertEqual(planted.read_text(), "#!/bin/bash\necho planted\n")
-        self.assertEqual(self.project.stat().st_mode & 0o777, 0o777)
-
-    def test_prepare_makes_an_empty_open_folder_private(self):
-        self.project.mkdir(parents=True)
-        self.project.chmod(0o777)
-        self.prepare()
-        self.assertEqual(self.project.stat().st_mode & 0o777, 0o700)
-        self.tokens()
-        result = self.call("check")
-        self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_prepare_and_start_reject_a_symlinked_project_folder(self):
+    def test_start_rejects_a_symlinked_project_folder(self):
         real = self.base / "real-fluxer"
-        real.mkdir(mode=0o700)
         self.project.parent.mkdir(parents=True)
         self.project.symlink_to(real)
-        result = self.call("prepare", "chat.example.com", "admin@example.com", "192.168.1.10")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("must be a folder, not a symbolic link", result.stderr)
-        self.assertEqual(list(real.iterdir()), [])
-
-        self.env["FLUXER_PROJECT_DIR"] = str(real)
-        self.prepare()
-        self.tokens()
-        self.env["FLUXER_PROJECT_DIR"] = str(self.project)
+        self.assertEqual(self.setup_project(project=real).returncode, 0)
+        for name in ("cloudflare-dns-token", "cloudflare-tunnel-token"):
+            (real / "secrets" / name).write_text("unused-test-token")
         result = self.call("start")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("must be a folder, not a symbolic link", result.stderr)

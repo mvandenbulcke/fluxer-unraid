@@ -4,6 +4,66 @@ Unraid® is a registered trademark of Lime Technology, Inc. This application is 
 
 Each version has an exact heading for the package builder. Release notes separate package changes from runtime test results. Changes for the next release wait under **Unreleased**. The builder never ships that section. Rename it to the release version before the release build.
 
+## 2026.12.02.4
+
+New installs now run Fluxer in its official single container. Classic installs, the old set of containers in `/mnt/user/appdata/fluxer`, keep working, and **Settings > Fluxer** offers a guided move that can be undone until you finish it. A test build passed the move from Fluxer `2026.1124.80040` on Unraid 7.3.4 on December 2, 2026: **Check the move**, **Move Fluxer** in 68 seconds with about one minute offline, the Cloudflare route change, **Finish the move**, and **Back up now**. A new single container install, upgrades, restores, and **Undo the move** are not yet tested on Unraid. Automated tests with a simulated Docker cover them.
+
+**Fluxer release**
+
+- Bundle Fluxer `2026.1201.184727` as the single container image `ghcr.io/fluxerapp/fluxer`, pinned by digest in `unraid-plugin/container/release.json`. Pin cloudflared `2026.10.3` by digest too. The package build refuses a `release.json` without these pins.
+- Classic installs keep the bundled Fluxer `2026.1124.80040`, the last release of the old layout. Upstream gives that layout no more releases or security fixes.
+
+**New installs**
+
+- Setup asks for the domain, the data folder, the NAS LAN address, and the Cloudflare Tunnel token. It no longer asks for a certificate email or a DNS API token.
+- The plugin writes `compose.yaml`, `.env`, `fluxer.env`, and the token file in `/mnt/user/appdata/fluxer-container`, and runs the containers `fluxer` and `fluxer-cloudflared`. The tunnel route is HTTP `fluxer:8080`. The call ports bind to the NAS LAN address.
+- The data folder must be on a pool or an array disk with XFS, Btrfs, ZFS, or ext4. Setup refuses `/mnt/user`, `/mnt/user0`, Unassigned Devices, remote shares, symbolic links, and a share whose mover moves the files off the device. It suggests `appdata/fluxer-data` on each mounted pool, and gives the folder to the Fluxer user with mode 700.
+- Start refuses an empty data folder after Fluxer was healthy once, because a pool that is not mounted can look empty. A restore from the copy folder still works then. After a lost pool, it also creates the missing data folder for the Fluxer user.
+- **Show setup token** reads the token from the running container. After the first admin account exists, as on a moved or restored instance, it says "The admin account exists, so the setup token no longer works. Sign in with that account."
+- `compose.override.yaml` and `fluxer.env` are yours to change. When a plugin update changes `compose.yaml`, Start and upgrades install the new file with one log line. They keep your copy as `compose.yaml.replaced` only when you changed the file. The plugin knows its own file by the SHA256 in `.unraid/compose.yaml.sha256`.
+
+**Upgrades and backups for the single container**
+
+- **Upgrade Fluxer** needs 2 GiB plus about 2.2 times the size of the database free in the data folder, for the backup that Fluxer makes before a newer release starts, and names the GiB it needs. It downloads the bundled release while Fluxer runs, then starts it and waits up to 20 minutes. When the new release does not become healthy, the plugin goes back to the previous release. When Fluxer's log asks for it, it also restores the backup that Fluxer made before the upgrade.
+- Automatic upgrades run at 04:00 NAS time when Fluxer runs and the bundled release is newer. They do not retry a release that failed.
+- A plugin update that pins a newer cloudflared image reaches existing installs at the next Start. Start downloads the image, sets `CLOUDFLARED_IMAGE` in `.env`, logs one line, and Docker Compose creates `fluxer-cloudflared` again. When the download fails, Fluxer starts with the old image. **Upgrade Fluxer** logs the change too.
+- **Backups** sets Fluxer's own schedule: daily, weekly, or off, and how many backups to keep. The default is daily at 03:00 UTC, keeping 7.
+- **Back up now** saves a backup at once. The plugin keeps its own 3 newest backups.
+- The plugin can copy the backups to a folder on another disk each day, two hours after the backup hour, and keeps the newest copies.
+- **Restore** lists the backups in the data folder and the copy folder. When Fluxer runs, it saves a safety backup first and goes back to it when the restore fails.
+
+**Move from the classic layout**
+
+- **Check the move** lists what stops the move, the space it needs, and the settings it copies to `fluxer.env` or leaves out. It changes nothing.
+- The move leaves out `FLUXER_LIVEKIT_TCP_PORT` and `FLUXER_LIVEKIT_UDP_PORT` when they differ from 7881 and 7882, the voice ports that the single container publishes. The check then says to forward 7881 and 7882, or how to keep the old ports.
+- **Move Fluxer** downloads and checks the new release while the old containers run. It then stops them, saves a complete backup in `fluxer-upgrades`, copies the data with `fluxerd import`, restores it in the single container, and starts Fluxer. A failed step removes the new containers, puts the new data folder aside, and starts the old containers again.
+- **Finish the move** first saves a backup of the moved instance, then removes the old containers and their images, and renames the old `.env` to `.env.moved`. If the backup fails, the old containers stay. The old files stay until you delete them.
+- **Undo the move** starts the old containers again, before you finish or after a move that a reboot stopped. Like Start, it first refuses an old project folder that other users can change, and shows the command that fixes it. A failed move starts the old containers again only when other users cannot change that folder.
+- You change the Cloudflare route from HTTPS `traefik:443` to HTTP `fluxer:8080` yourself. Search starts empty after the move, so reindex it once in the admin panel.
+
+**Settings page**
+
+- Show the sections of the current layout: setup, the classic containers with the move, the move while it runs, the review after it, an interrupted move, or the single container.
+- Show the installed and bundled release, the data folder, the backups, the tunnel route values, and notes for an array disk, a local `compose.override.yaml`, and changed settings that need a restart.
+- Write dated `Upgrade:`, `Restore:`, `Backup:`, `Backup copy:`, `Move:`, `Finish move:`, and `Undo move:` lines to `/var/log/fluxer-unraid.log`. After a failed upgrade, or a move that fails while Fluxer starts, also write the last 200 lines of the `fluxer` container log, which Docker deletes when the plugin goes back. Send an Unraid alert when an upgrade, backup, backup copy, restore, move, finish, or undo fails, also when you started it.
+- Read the controller's answer from standard output only, so a long backup list or a warning no longer breaks a reply.
+- When another operation runs, an upgrade, restore, backup, or move step that you start does not run. Settings shows that reason next to its button, and the log gets a `Refused.` line.
+
+**Classic installs**
+
+- Backup retention now removes complete backups older than 30 days by default. This also applies to installs that never saved a retention setting. It still keeps the newest backup and preserved projects. A saved 0 keeps every backup.
+- The guided upgrade and **Restore backup** write dated `Upgrade:` and `Restore:` lines to the log, with the Docker Compose output and secret values hidden.
+- Settings no longer shows a completed restore after a later Start, Stop, or automatic start.
+- The DNS API token stays in the token form for classic installs only.
+
+**Security**
+
+- Hide secret values in the Docker and `fluxerd` output that reaches the log. This covers settings whose names contain words such as `TOKEN`, `PASSWORD`, `SECRET`, or `KEY`, and the content of secret files.
+- Refuse Start, automatic start, upgrades, backups, and restores when other users can read the settings or change the Fluxer folder, or when it contains a symbolic link. The message shows the command that fixes the permissions.
+- Keep the token file, `.env`, `fluxer.env`, and the plugin state private with mode 600 or 700. Create the copy folder with mode 700, and refuse one that other users can change.
+- Refuse containers named `fluxer` or `fluxer-cloudflared` that the plugin did not make.
+- The move never copies the passwords, keys, or setup token of the old containers to `fluxer.env`.
+
 ## 2026.12.02.2
 
 A test build of this release passed on Unraid 7.3.4 on December 2, 2026. Only messages and guides changed after that build. The test covered the install over 2026.11.15.2, **Start Fluxer**, the guided upgrade from Fluxer `2026.1114.195738` to `2026.1124.80040`, a restore of that upgrade's backup, and a second upgrade. Each step passed the container health checks, and the public checks returned HTTP 200. Not yet tested on Unraid: the upgrade from `2026.1102.205049`, automatic start after Docker starts, the daily upgrade, cleanup and certificate jobs, and certificate renewal.
