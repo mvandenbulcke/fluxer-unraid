@@ -135,7 +135,7 @@ class UnraidPhpLibraryTests(unittest.TestCase):
                 self.assertEqual(actual, expected)
         self.assertEqual(
             self.run_php([("tokenError", label, "", True), ("tokenError", label, "", False)]),
-            ["Enter both Cloudflare tokens before you save setup.", None],
+            ["Enter the Cloudflare Tunnel token before you save setup.", None],
         )
 
     def test_tunnel_token_is_taken_from_a_pasted_install_command(self):
@@ -221,6 +221,9 @@ class UnraidPhpLibraryTests(unittest.TestCase):
             (({"locked": False, "state": "running"}, {"state": "ready"}, {"state": "idle"}), True),
             ((idle, {"state": "running"}, {"state": "idle"}), True),
             ((idle, {"state": "failed"}, {"state": "running"}), True),
+            ((idle, {}, {}, {"layout": "container", "operation": {"state": "completed"}}), False),
+            ((idle, {}, {}, {"layout": "container", "operation": {"state": "running"}}), True),
+            ((idle, {}, {}, {"layout": "moving", "operation": {"state": "idle"}}), True),
         ]
         results = self.run_php([("statusPending", *arguments) for arguments, _ in cases])
         self.assertEqual(results, [expected for _, expected in cases])
@@ -250,6 +253,365 @@ class UnraidPhpLibraryTests(unittest.TestCase):
             fcntl.flock(lock, fcntl.LOCK_EX)
             self.assertTrue(pending())
         self.assertFalse(pending())
+
+
+    def test_action_lists(self):
+        actions, background = self.run_php([("fluxerActions",), ("backgroundActions",)])
+        self.assertEqual(actions, ACTIONS)
+        self.assertNotIn("prepare", actions)
+        self.assertLessEqual(set(background), set(actions))
+        self.assertEqual(set(background), {
+            "start", "stop", "upgrade", "restore", "release_upgrade", "backup_now", "backup_restore", "move", "move_finish", "move_undo",
+        })
+
+    def test_each_action_runs_only_in_its_layouts(self):
+        allowed = {
+            "status": LAYOUTS + ["unavailable"],
+            "configure": ["none"],
+            "save_tokens": ["classic", "container", "moved"],
+            "start": ["classic", "container", "moved"],
+            "stop": ["classic", "container", "moved"],
+            "setup_token": ["classic", "container", "moved"],
+            "auto_upgrade_set": ["classic", "container", "moved"],
+            "upgrade": ["classic"],
+            "restore": ["classic", "none"],
+            "retention_set": ["classic", "none"],
+            "release_upgrade": ["container", "moved"],
+            "backup_now": ["container", "moved"],
+            "backup_settings": ["container", "moved"],
+            "backup_restore": ["container", "moved"],
+            "move_check": ["classic"],
+            "move": ["classic"],
+            "move_finish": ["moved"],
+            "move_undo": ["moved", "move_interrupted"],
+        }
+        self.assertEqual(sorted(allowed), sorted(ACTIONS))
+        cases = [(action, layout) for action in ACTIONS for layout in LAYOUTS + ["unavailable", "bogus"]]
+        results = self.run_php([("layoutRefusal", action, layout) for action, layout in cases])
+        for (action, layout), refusal in zip(cases, results):
+            with self.subTest(action=action, layout=layout):
+                if layout in allowed[action]:
+                    self.assertIsNone(refusal)
+                    continue
+                self.assertIsInstance(refusal, str)
+                self.assertNotIn("—", refusal)
+                if layout == "moving":
+                    self.assertEqual(refusal, "Another Fluxer operation is in progress. Wait for it to finish.")
+                elif layout == "move_interrupted":
+                    self.assertEqual(refusal, "The move stopped before it finished. Select Undo the move in Settings > Fluxer.")
+        self.assertEqual(
+            self.run_php([
+                ("layoutRefusal", "prepare", "none"), ("layoutRefusal", "configure", "classic"),
+                ("layoutRefusal", "start", "none"), ("layoutRefusal", "backup_now", "classic"),
+                ("layoutRefusal", "upgrade", "container"), ("layoutRefusal", "move", "moved"),
+            ]),
+            ["The requested action is not available.",
+             "Fluxer already has settings. Use the token form to change the Cloudflare Tunnel token.",
+             "Save setup before you start Fluxer.",
+             "Move Fluxer to the single container before you use this action.",
+             "This action is only for the old containers. Fluxer now runs in the single container.",
+             "Fluxer already runs in the single container."],
+        )
+
+    def test_data_folder_validation(self):
+        valid = [
+            "/mnt/nand/fluxer", "/mnt/nand/appdata/fluxer-data", "/mnt/cache/appdata/fluxer-data", "/mnt/disk1/fluxer/data",
+            "/mnt/zfs-capacity/a_b/c.d", "/mnt/nand/" + "a" * 245,
+        ]
+        invalid = [
+            "", "relative/path", "/mnt/nand", "/mnt/nand/", "/mnt/nand/fluxer/", "/mnt//nand/fluxer", "/mnt/nand//fluxer",
+            "/mnt/nand/./fluxer", "/mnt/nand/../fluxer", "/mnt/nand/fluxer/..", "/mnt/nand/fluxer/.",
+            "/mnt/user/appdata/fluxer", "/mnt/user0/appdata/fluxer", "/mnt/rootshare/a/b", "/mnt/remotes/a/b",
+            "/mnt/addons/a/b", "/mnt/disks/usb/fluxer", "/srv/nand/fluxer", "/mnt/nand/flux er", "/mnt/nand/fluxer\n",
+            "/mnt/nand/fluxer$(id)", "/mnt/nand/" + "a" * 246, "/mnt/nand/café",
+        ]
+        results = self.run_php([("dataFolderError", value) for value in valid + invalid])
+        for value, error in zip(valid + invalid, results):
+            with self.subTest(value=value):
+                if value in valid:
+                    self.assertIsNone(error)
+                else:
+                    self.assertIsInstance(error, str)
+        self.assertEqual(
+            self.run_php([("dataFolderError", "/mnt/user/appdata/fluxer"), ("dataFolderError", "/mnt/nand")]),
+            ["Fluxer cannot keep its data in /mnt/user. Use a pool, such as /mnt/cache, or an array disk.",
+             "Use a folder inside a pool or array disk, such as /mnt/cache/appdata/fluxer-data."],
+        )
+
+    def test_copy_folder_validation(self):
+        cases = [
+            ("", None), ("/mnt/user/backups", None), ("/mnt/user/backups/fluxer", None), ("/mnt/disk3/backups/fluxer", None),
+            ("/mnt/nand/backups", None),
+        ]
+        results = self.run_php([("copyFolderError", value) for value, _ in cases])
+        self.assertEqual(results, [expected for _, expected in cases])
+        for value in ["/mnt/user", "/mnt/user0/backups", "/mnt/disks/usb/backups", "/mnt/remotes/nas/backups", "/backups/fluxer",
+                      "/mnt/user/backups/", "/mnt/user/../etc", "backups", "/mnt/user/back ups"]:
+            with self.subTest(value=value):
+                self.assertIsInstance(self.run_php([("copyFolderError", value)])[0], str)
+
+    def test_backup_ids_name_a_folder_and_an_archive(self):
+        name = "fluxer-chat.example.com-20261202-030000.tar.zst"
+        cases = [
+            (f"data/{name}", f"data/{name}"), (f"copy/{name}", f"copy/{name}"),
+            ("copy/fluxer-chat.example.com-20261202-030000-2.tar.zst", "copy/fluxer-chat.example.com-20261202-030000-2.tar.zst"),
+            (name, None), (f"other/{name}", None), (f"data/../{name}", None), (f"data/{name}.partial", None),
+            ("data/fluxer-Chat.example.com-20261202-030000.tar.zst", None), ("data/fluxer-chat.example.com-2026120-030000.tar.zst", None),
+            (f"data/{name}\n", None), (None, None), (12, None),
+        ]
+        self.check_table("containerBackupId", cases)
+
+    def test_backup_settings_validation(self):
+        cases = [
+            (("daily", "7", "7", ""), None), (("weekly", "1", "365", "/mnt/user/backups/fluxer"), None), (("off", "365", "1", ""), None),
+            (("hourly", "7", "7", ""), "Select daily, weekly, or off for scheduled backups."),
+            (("daily", "0", "7", ""), "Keep from 1 to 365 scheduled backups."),
+            (("daily", "366", "7", ""), "Keep from 1 to 365 scheduled backups."),
+            (("daily", "07", "7", ""), "Keep from 1 to 365 scheduled backups."),
+            (("daily", "7", "x", ""), "Keep from 1 to 365 backup copies."),
+            (("daily", "7", "7", "/mnt/user0/backups"), "Use a copy folder in a share, pool, or array disk, such as /mnt/user/backups/fluxer."),
+        ]
+        results = self.run_php([("backupSettingsError", *arguments) for arguments, _ in cases])
+        for (arguments, expected), actual in zip(cases, results):
+            with self.subTest(arguments=arguments):
+                self.assertEqual(actual, expected)
+
+    def test_container_info_keeps_only_expected_fields(self):
+        info = container_info()
+        info["secret"] = FAKE_SECRET
+        info["backups"]["list"].append({"id": "data/../../etc/passwd", "created_at": "2026-12-02T03:00:00Z", "size": 1, "token": FAKE_SECRET})
+        info["backups"]["list"].append({"id": "data/fluxer-chat.example.com-20261201-030000.tar.zst", "created_at": "yesterday", "size": 1})
+        info["backups"]["list"].append({"id": "copy/fluxer-chat.example.com-20261203-030000.tar.zst", "created_at": "2026-12-03T03:00:00Z",
+                                        "size": -5, "made_by_plugin": "yes"})
+        info["move"]["left_out_settings"] = ["MY_OWN_KEY", f"MY_KEY={FAKE_SECRET}", "MY_OWN_KEY", 7]
+        info["setup"]["pools"] = ["nand", "zfs-capacity", "user", "../x", "nand"]
+        info["operation"] = {"operation": "backup", "state": "completed", "phase": None, "message": "Backup saved: x.",
+                             "request_id": REQUEST_ID, "started_at": "2026-12-02T03:00:00Z", "finished_at": "2026-12-02T03:01:00Z",
+                             "password": FAKE_SECRET}
+        result = self.run_php([("normaliseContainerInfo", info)])[0]
+        self.assertNotIn(FAKE_SECRET, json.dumps(result))
+        self.assertEqual(sorted(result), sorted(CONTAINER_KEYS))
+        self.assertEqual(result["layout"], "container")
+        self.assertEqual(result["setup"], {"pools": ["nand", "zfs-capacity"], "suggested": "/mnt/nand/appdata/fluxer-data"})
+        self.assertEqual(result["data_folder"], "/mnt/nand/appdata/fluxer-data")
+        self.assertEqual(result["domain"], "chat.example.com")
+        self.assertEqual(result["release"], {"installed": "2026.1124.80040", "bundled": "2026.1201.184727", "available": True, "message": ""})
+        self.assertEqual(result["operation"], {k: v for k, v in info["operation"].items() if k != "password"})
+        self.assertEqual([item["id"] for item in result["backups"]["list"]], [
+            "copy/fluxer-chat.example.com-20261203-030000.tar.zst", "data/fluxer-chat.example.com-20261202-030000.tar.zst",
+        ])
+        self.assertEqual(result["backups"]["list"][0], {
+            "id": "copy/fluxer-chat.example.com-20261203-030000.tar.zst", "created_at": "2026-12-03T03:00:00Z",
+            "size": None, "made_by_plugin": False,
+        })
+        self.assertEqual(result["backups"]["list"][1]["size"], 12345)
+        self.assertEqual((result["backups"]["schedule"], result["backups"]["keep"], result["backups"]["copy_keep"]), ("daily", 7, 7))
+        self.assertEqual(result["move"]["left_out_settings"], ["MY_OWN_KEY"])
+        self.assertFalse(result["move"]["available"])
+        self.assertEqual(result["tunnel_route"], {"service": "HTTP", "url": "fluxer:8080"})
+        self.assertEqual(result["auto_upgrade"], {"enabled": False, "last_attempt": None})
+
+    def test_container_info_falls_back_to_safe_values(self):
+        broken = {
+            "layout": "exploded", "setup": "x", "data_folder": "/mnt/user/appdata/fluxer", "domain": "https://chat.example.com",
+            "release": {"installed": "bad release", "bundled": "2026.1201.184727", "available": True, "message": 5},
+            "operation": {"operation": "format_disk", "state": "running", "message": "No."},
+            "backups": {"schedule": "hourly", "keep": 0, "copy_folder": "/etc", "copy_keep": "7", "list": {"a": 1}},
+            "move": {"state": "teleported", "available": "true"},
+            "tunnel_route": {"service": "FTP", "url": "fluxer:8080"},
+            "auto_upgrade": {"enabled": "false"},
+        }
+        empty, junk = self.run_php([("normaliseContainerInfo", None), ("normaliseContainerInfo", broken)])
+        for result in (empty, junk):
+            with self.subTest(result=result):
+                self.assertEqual(result["layout"], "unavailable")
+                self.assertEqual(result["setup"], {"pools": [], "suggested": None})
+                self.assertIsNone(result["data_folder"])
+                self.assertIsNone(result["domain"])
+                self.assertFalse(result["release"]["available"])
+                self.assertEqual(result["operation"], IDLE_OPERATION)
+                self.assertEqual(result["backups"], {"schedule": None, "keep": None, "copy_folder": "", "copy_keep": None, "list": []})
+                self.assertEqual(result["move"], {"state": "none", "available": False, "message": "", "data_folder": None,
+                                                  "moved_at": None, "left_out_settings": []})
+                self.assertIsNone(result["tunnel_route"])
+                self.assertIsNone(result["auto_upgrade"])
+        # An upgrade is not available while another operation runs.
+        info = container_info()
+        info["operation"] = {"operation": "backup", "state": "running", "request_id": REQUEST_ID}
+        classic = {**container_info(), "layout": "classic", "move": {**container_info()["move"], "available": True}}
+        running, moved = self.run_php([("normaliseContainerInfo", info), ("normaliseContainerInfo", classic)])
+        self.assertFalse(running["release"]["available"])
+        self.assertEqual(running["operation"]["state"], "running")
+        self.assertTrue(moved["move"]["available"])
+
+    def test_move_check_keeps_only_expected_fields(self):
+        check = {
+            "ready": True, "problems": [], "notes": ["Change the Cloudflare Tunnel route.", "", 4], "release": "2026.1124.80040",
+            "target": "2026.1201.184727", "data_folder": "/mnt/nand/appdata/fluxer-data", "space_needed": 123, "space_free": 456,
+            "copied_settings": ["FLUXER_EMAIL_SMTP_HOST", f"FLUXER_EMAIL_SMTP_PASSWORD={FAKE_SECRET}"], "left_out_settings": ["MY_OWN_KEY"],
+            "values": {"FLUXER_EMAIL_SMTP_HOST": FAKE_SECRET},
+        }
+        ready, failed_exit, problems, missing, garbage = self.run_php([
+            ("normaliseMoveCheck", check, 0),
+            ("normaliseMoveCheck", check, 1),
+            ("normaliseMoveCheck", {**check, "ready": True, "problems": ["Upgrade to 2026.1124.80040 first."]}, 0),
+            ("normaliseMoveCheck", {**check, "data_folder": "/mnt/user/appdata/fluxer"}, 0),
+            ("normaliseMoveCheck", "not json", 0),
+        ])
+        self.assertNotIn(FAKE_SECRET, json.dumps([ready, failed_exit, problems, missing, garbage]))
+        self.assertEqual(ready, {
+            "ready": True, "problems": [], "notes": ["Change the Cloudflare Tunnel route."], "release": "2026.1124.80040",
+            "target": "2026.1201.184727", "data_folder": "/mnt/nand/appdata/fluxer-data", "space_needed": 123, "space_free": 456,
+            "copied_settings": ["FLUXER_EMAIL_SMTP_HOST"], "left_out_settings": ["MY_OWN_KEY"],
+        })
+        unfinished = "The move check did not finish. Check /var/log/fluxer-unraid.log, then try again."
+        self.assertEqual((failed_exit["ready"], failed_exit["problems"]), (False, [unfinished]))
+        self.assertEqual((problems["ready"], problems["problems"]), (False, ["Upgrade to 2026.1124.80040 first."]))
+        self.assertEqual((missing["ready"], missing["data_folder"]), (False, None))
+        self.assertEqual((garbage["ready"], garbage["problems"], garbage["copied_settings"]), (False, [unfinished], []))
+
+    def test_release_upgrade_needs_the_bundled_release(self):
+        container = self.run_php([("normaliseContainerInfo", container_info())])[0]
+        same = {**container, "release": {**container["release"], "installed": "2026.1201.184727", "available": False}}
+        blocked = {**container, "release": {**container["release"], "available": False, "message": "Fluxer must run first."}}
+        running = {**container, "operation": {**container["operation"], "state": "running"}}
+        results = self.run_php([
+            ("releaseUpgradeError", container, "2026.1201.184727"),
+            ("releaseUpgradeError", container, "2026.1124.80040"),
+            ("releaseUpgradeError", container, None),
+            ("releaseUpgradeError", same, "2026.1201.184727"),
+            ("releaseUpgradeError", blocked, "2026.1201.184727"),
+            ("releaseUpgradeError", running, "2026.1201.184727"),
+        ])
+        changed = "The bundled release changed. Refresh the status before you try again."
+        self.assertEqual(results, [
+            None, changed, changed, "Fluxer already runs the bundled release.", "Fluxer must run first.",
+            "Another Fluxer operation is in progress. Wait for it to finish.",
+        ])
+
+    def test_instance_url_follows_the_active_layout(self):
+        container = {"domain": "new.example.com"}
+        cases = [
+            (("classic", "old.example.com", container), "https://old.example.com"),
+            (("classic", None, container), None),
+            (("container", "old.example.com", container), "https://new.example.com"),
+            (("moved", None, container), "https://new.example.com"),
+            (("moving", "old.example.com", container), None),
+            (("none", None, container), None),
+            (("container", None, {"domain": "https://bad"}), None),
+        ]
+        results = self.run_php([("instanceUrl", *arguments) for arguments, _ in cases])
+        self.assertEqual(results, [expected for _, expected in cases])
+
+
+class ControlEndpointTests(unittest.TestCase):
+    """control.php ends a request outside Unraid, so these tests read its source."""
+
+    def setUp(self):
+        self.control = CONTROL.read_text()
+
+    def test_status_reply_has_the_documented_fields(self):
+        status = re.search(r"if \(\$action === 'status'\) \{(.*?)\n\}\n", self.control, re.DOTALL).group(1)
+        reply = re.search(r"reply\(\[(.*?)\]\);", status, re.DOTALL).group(1)
+        self.assertEqual(re.findall(r"^\s*'(\w+)' =>", reply, re.MULTILINE), [
+            "ok", "layout", "configured", "prerequisites", "exit_code", "status", "pending", "action", "upgrade", "restore",
+            "retention", "auto_upgrade", "container", "url",
+        ])
+        self.assertIn("'container' => $container,", reply)
+        self.assertIn("'auto_upgrade' => $container['auto_upgrade'],", reply)
+        self.assertIn("'pending' => statusPending($actionInfo, $upgrade ?? [], $restore ?? [], $container),", reply)
+        self.assertIn("$upgrade = $classic ? operationInfo('upgrade') : null;", status)
+        self.assertIn("$restore = $classic ? operationInfo('restore') : null;", status)
+
+    def test_actions_come_from_the_library_and_check_the_layout(self):
+        self.assertIn("if (!in_array($action, fluxerActions(), true)) {", self.control)
+        self.assertIn("$refusal = layoutRefusal($action, $layout);", self.control)
+        self.assertNotIn("'prepare'", self.control)
+        self.assertIn("const FLUXER_CONTAINER = '/mnt/user/appdata/fluxer-container';", self.control)
+        # The list lives in lib.php, so every action that control.php names has a handler here.
+        for action in ACTIONS:
+            with self.subTest(action=action):
+                self.assertIn(f"'{action}'", self.control)
+
+    def test_security_model_is_kept(self):
+        for line in (
+            "if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {",
+            "if (PHP_SAPI === 'cli' || !is_file('/etc/unraid-version') || $prepend === false || !in_array($prepend, $included, true)) {",
+            "if ((int) ($_SERVER['CONTENT_LENGTH'] ?? 0) > 32768) {",
+            "$process = proc_open($arguments, $descriptors, $pipes, FLUXER_PLUGIN, null, ['bypass_shell' => true]);",
+            "$lock = @fopen('/var/lock/fluxer-unraid.lock', 'c');",
+            "if ($lock === false || !flock($lock, LOCK_EX | LOCK_NB)) {",
+        ):
+            with self.subTest(line=line):
+                self.assertIn(line, self.control)
+        self.assertNotRegex(self.control, r"\$_(?:GET|REQUEST|COOKIE)\b")
+        self.assertNotRegex(self.control, r"\b(?:shell_exec|passthru|system|popen)\s*\(")
+        # The only shell command starts a background action. Every argument is quoted, and the request ID comes last.
+        self.assertEqual(len(re.findall(r"\bexec\(", self.control)), 1)
+        self.assertIn("$background = 'nohup ' . implode(' ', array_map('escapeshellarg', [$helper, $action, ...$arguments, $requestId]))", self.control)
+        self.assertIn(". ' </dev/null >>' . escapeshellarg(FLUXER_LOG) . ' 2>&1 &';", self.control)
+        self.assertIn("if (in_array($action, backgroundActions(), true)) {", self.control)
+        # Every field comes through field() or the fixed on/off check.
+        self.assertEqual(re.findall(r"\$_POST\[([^\]]+)\]", self.control), ["$name", "'enabled'"])
+
+    def test_move_check_waits_three_minutes_and_gates_the_move(self):
+        self.assertIn("helper(['move_check', $folder], 180);", self.control)
+        move = re.search(r"if \(\$action === 'move'\) \{(.*?)\n\}\n", self.control, re.DOTALL).group(1)
+        self.assertIn("$check = moveCheck($folder);", move)
+        self.assertIn("if (!$check['ready'] || $check['data_folder'] !== $folder) {", move)
+        self.assertLess(move.index("requireIdle($container);"), move.index("moveCheck($folder)"))
+
+    def test_container_tokens_go_to_the_container_project(self):
+        self.assertIn(
+            "saveTokens(FLUXER_CONTAINER, ['cloudflare-tunnel-token' => $tunnel], FLUXER_CONTAINER . '/.unraid/tunnel-token-changed');",
+            self.control,
+        )
+        self.assertIn(
+            "saveTokens(FLUXER_PROJECT, ['cloudflare-dns-token' => $dns, 'cloudflare-tunnel-token' => $tunnel], "
+            "FLUXER_PROJECT . '/.cloudflare-tokens-changed');",
+            self.control,
+        )
+        configure = re.search(r"if \(\$action === 'configure'\) \{(.*?)\n\}\n", self.control, re.DOTALL).group(1)
+        self.assertIn("helper(['setup', $domain, $folder, $nas], 60);", configure)
+        self.assertNotIn("email", configure)
+        self.assertNotIn("dns_token", configure)
+        self.assertLess(configure.index("helper(['setup'"), configure.index("saveTokens(FLUXER_CONTAINER"))
+
+    def test_user_messages_use_no_em_dashes(self):
+        for path in (CONTROL, LIB):
+            with self.subTest(path=path.name):
+                self.assertNotIn("—", path.read_text())
+
+
+FAKE_SECRET = "fake-secret-value-4f1c9e"
+LAYOUTS = ["none", "classic", "container", "moving", "moved", "move_interrupted"]
+ACTIONS = [
+    "configure", "save_tokens", "start", "stop", "status", "setup_token", "upgrade", "restore", "retention_set",
+    "auto_upgrade_set", "release_upgrade", "backup_now", "backup_settings", "backup_restore", "move_check", "move",
+    "move_finish", "move_undo",
+]
+CONTAINER_KEYS = ["layout", "setup", "data_folder", "domain", "release", "operation", "backups", "move", "tunnel_route", "auto_upgrade"]
+IDLE_OPERATION = {"operation": None, "state": "idle", "phase": None, "message": "", "request_id": None,
+                  "started_at": None, "finished_at": None}
+
+
+def container_info():
+    """A container_info reply as the spec describes it."""
+    return {
+        "layout": "container",
+        "setup": {"pools": ["nand", "zfs-capacity"], "suggested": "/mnt/nand/appdata/fluxer-data"},
+        "data_folder": "/mnt/nand/appdata/fluxer-data",
+        "domain": "chat.example.com",
+        "release": {"installed": "2026.1124.80040", "bundled": "2026.1201.184727", "available": True, "message": ""},
+        "operation": dict(IDLE_OPERATION),
+        "backups": {"schedule": "daily", "keep": 7, "copy_folder": "", "copy_keep": 7, "list": [
+            {"id": "data/fluxer-chat.example.com-20261202-030000.tar.zst", "created_at": "2026-12-02T03:00:00Z", "size": 12345,
+             "made_by_plugin": False},
+        ]},
+        "move": {"state": "none", "available": True, "message": "", "data_folder": None, "moved_at": None, "left_out_settings": []},
+        "tunnel_route": {"service": "HTTP", "url": "fluxer:8080"},
+        "auto_upgrade": {"enabled": False, "last_attempt": None},
+    }
 
 
 if __name__ == "__main__":
