@@ -45,7 +45,8 @@ jobs:
       - if: steps.token.outputs.present == 'true'
         uses: actions/checkout@v7.0.1
         with:
-          fetch-depth: 1
+          # A package test checks every committed compose.ingress.yml, so it needs the full history.
+          fetch-depth: 0
       - name: Run Claude
         if: steps.token.outputs.present == 'true'
         uses: anthropics/claude-code-action@9f8ede8e419ef9c96137a6e6da7e943d25a08412 # v1.0.292
@@ -55,4 +56,4 @@ jobs:
             actions: read
           claude_args: |
             --allowedTools "Bash(python3 -m unittest:*),Bash(python3 tools/build-unraid-plugin.py:*),Bash(bash -n:*),Bash(php -l:*),Bash(git diff --check:*),Bash(pipx run --spec shellcheck-py==0.11.0.1 shellcheck:*)"
-            --append-system-prompt "When someone asks you to record a lesson, find the cause first. Then add one short rule to CLAUDE.md in its own commit."
+            --append-system-prompt "On a pull request, CLAUDE.md in the working tree is the copy from the base branch. The pull request copy is .claude-pr/CLAUDE.md. Before you edit CLAUDE.md, read .claude-pr/CLAUDE.md if it exists, and write that content to CLAUDE.md. Stage only the files that you changed, by name. Do not use git-add.sh -A or -u, and do not use git-commit.sh -a. When someone asks you to record a lesson, find the cause first. Then add one short rule to CLAUDE.md in its own commit."

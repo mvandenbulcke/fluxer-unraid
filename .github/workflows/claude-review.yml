@@ -15,8 +15,11 @@ concurrency:
 
 jobs:
   review:
-    # The action also skips pull requests from forks.
-    if: github.event.pull_request.draft == false && github.event.pull_request.user.login != 'dependabot[bot]'
+    # Skip drafts, Dependabot, and pull requests from forks. A fork run gets no secrets.
+    if: >-
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.user.login != 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -47,5 +50,8 @@ jobs:
           plugin_marketplaces: https://github.com/anthropics/claude-plugins-official.git
           plugins: code-review@claude-plugins-official
           prompt: /code-review:code-review --comment ${{ github.repository }}/pull/${{ github.event.pull_request.number }}
+          # The default permission mode allows only the listed tools. Comment text cannot make Claude approve, merge, or push.
           claude_args: |
             --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*),Bash(gh pr list:*),Bash(gh issue view:*),Bash(gh issue list:*),Bash(gh search:*)"
+            --permission-mode default
+            --append-system-prompt "Give these rules to every subagent. In this checkout, CLAUDE.md is the copy from the base branch. The pull request copy is .claude-pr/CLAUDE.md. When a rule check concerns CLAUDE.md, read the .claude-pr/ copy or the diff. In step 1 of the review, only an earlier comment that starts with '## Code review', or an inline review comment from Claude, counts as an earlier review. Comments from @claude tasks do not count."

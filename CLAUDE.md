@@ -41,4 +41,7 @@ The `claude-review.yml` workflow lets Claude review each pull request in CI. A p
 Mention `@claude` in a pull request or an issue to give Claude a task in CI.
 For example, ask Claude to fix a review finding or to record a lesson.
 To record a lesson, find the cause. Then add a short rule to this file, in its own commit.
-Both workflows need the `CLAUDE_CODE_OAUTH_TOKEN` repository secret. Without it, they skip Claude and show a notice.
+The review runs one time for each pull request from this repository. It stops when Claude already posted a review.
+Both workflows need the Claude GitHub app (<https://github.com/apps/claude>) on the repository. Without the app, the job fails.
+They also need the `CLAUDE_CODE_OAUTH_TOKEN` repository secret. Without the secret, they skip Claude and show a notice.
+On a pull request, the action puts the base branch copy of this file in the working tree. The workflow tells Claude to start from the pull request copy.
