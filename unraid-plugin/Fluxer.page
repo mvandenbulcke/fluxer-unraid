@@ -623,7 +623,16 @@ Markdown="false"
     var value = text(move.message);
     if (element.textContent !== value) { element.textContent = value; }
     element.classList.toggle('red-text', move.state === 'failed');
-    document.getElementById('fluxer-move-phase').textContent = text(operation.phase) || 'Starting';
+    // The steps of the move, as the controller names them in operation.phase.
+    var movePhases = {
+      checking: 'Checking Fluxer', preparing: 'Preparing the single container', pulling: 'Downloading Fluxer',
+      stopping: 'Stopping the old containers', backing_up: 'Backing up the old containers',
+      importing: 'Copying the data from the old containers', restoring: 'Restoring the data in the single container',
+      starting: 'Starting Fluxer in the single container'
+    };
+    var phase = text(operation.phase);
+    document.getElementById('fluxer-move-phase').textContent = !phase ? 'Waiting to start'
+      : Object.prototype.hasOwnProperty.call(movePhases, phase) ? movePhases[phase] : text(operation.message) || 'Running';
     document.getElementById('fluxer-move-started').textContent = localTime(operation.started_at);
     var progress = document.getElementById('fluxer-move-progress-message');
     if (progress.textContent !== text(operation.message)) { progress.textContent = text(operation.message); }
@@ -693,10 +702,15 @@ Markdown="false"
       if (operationRequest !== null) {
         var tracked = operationRequest;
         var result = trackedResult(tracked.action, data, action);
+        var refused = part('refused');
         if (tracked.id && result.request_id === tracked.id) {
           operationRequest = null;
           startSeen = startSeen || tracked.action === 'start';
           if (feedback === tracked.feedback) { showMessage('', false, tracked.feedback); }
+        } else if (tracked.id && refused.request_id === tracked.id) {
+          // Another operation held the lock, so the controller did not run this request.
+          operationRequest = null;
+          showMessage(text(refused.message) || 'The controller did not run this request.', true, tracked.feedback);
         } else if (Date.now() >= tracked.deadline) {
           operationRequest = null;
           showMessage('The controller did not report a result. Refresh the status and check ' + logPath + '.', true, tracked.feedback);

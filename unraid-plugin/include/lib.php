@@ -468,6 +468,12 @@ function normaliseContainerInfo(mixed $info): array
         && is_string($route['url'] ?? null) && preg_match('/\A[a-z0-9.-]{1,253}:[0-9]{1,5}\z/', $route['url']);
     $autoUpgrade = is_array($info['auto_upgrade'] ?? null) ? $info['auto_upgrade'] : [];
     $domain = $info['domain'] ?? null;
+    // A background request that the controller lock refused. Settings matches it to its request ID.
+    $refused = is_array($info['refused'] ?? null) ? $info['refused'] : [];
+    $refusedId = requestId($refused['request_id'] ?? null);
+    $refusedAction = $refused['action'] ?? null;
+    $refusedValid = $refusedId !== null && in_array($refusedAction, backgroundActions(), true)
+        && messageValue($refused['message'] ?? null) !== null;
 
     return [
         'layout' => $layout,
@@ -504,6 +510,12 @@ function normaliseContainerInfo(mixed $info): array
         'auto_upgrade' => is_bool($autoUpgrade['enabled'] ?? null)
             ? ['enabled' => $autoUpgrade['enabled'], 'last_attempt' => releaseValue($autoUpgrade['last_attempt'] ?? null)]
             : null,
+        'refused' => $refusedValid ? [
+            'action' => $refusedAction,
+            'request_id' => $refusedId,
+            'message' => messageValue($refused['message']),
+            'finished_at' => isoTime($refused['finished_at'] ?? null) ? $refused['finished_at'] : null,
+        ] : null,
     ];
 }
 

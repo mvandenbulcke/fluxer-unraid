@@ -48,6 +48,26 @@ class UnraidSettingsPageTests(unittest.TestCase):
         self.assertIn("if (name === 'upgrade' || name === 'restore') { return data[name] || {}; }", self.script)
         self.assertIn("return part('operation');", self.script)
 
+    def test_a_request_that_the_lock_refused_reports_at_once(self):
+        # The controller saves the refusal apart from operation.json, and container_info passes it on.
+        self.assertIn("var refused = part('refused');", self.script)
+        self.assertIn("} else if (tracked.id && refused.request_id === tracked.id) {", self.script)
+        self.assertIn("showMessage(text(refused.message) || 'The controller did not run this request.', true, tracked.feedback);",
+                      self.script)
+        self.assertLess(self.script.index("refused.request_id === tracked.id"), self.script.index("Date.now() >= tracked.deadline"))
+
+    def test_move_progress_names_each_step_in_words(self):
+        move = (ROOT / "unraid-plugin/scripts/move.sh").read_text()
+        run_move = re.search(r"\nrun_move\(\) \{\n(.*?)\n\}\n", move, re.DOTALL).group(1)
+        phases = {"checking", *re.findall(r"operation_set_phase (\w+) ", run_move)}
+        self.assertGreater(len(phases), 5)
+        labels = re.search(r"var movePhases = \{(.*?)\};", self.script, re.DOTALL).group(1)
+        self.assertEqual(set(re.findall(r"(\w+): '[A-Z][a-z]", labels)), phases)
+        self.assertNotIn("text(operation.phase) || 'Starting'", self.script)
+        self.assertIn("!phase ? 'Waiting to start'", self.script)
+        self.assertIn("Object.prototype.hasOwnProperty.call(movePhases, phase) ? movePhases[phase] : text(operation.message) || 'Running'",
+                      self.script)
+
     def test_a_refused_start_hides_the_previous_result(self):
         # The check refuses a Start before it runs. The line below the buttons must not show an older result.
         self.assertIn("if (action === 'start' && lastAction.state !== 'running') {", self.script)

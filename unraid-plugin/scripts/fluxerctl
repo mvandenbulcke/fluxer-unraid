@@ -349,6 +349,52 @@ action_status_record() {
   fi
   printf '{}'
 }
+# A background action that the lock refuses saves the refusal here, apart from operation.json, which
+# belongs to the operation that holds the lock. Settings matches it to the request ID of its request.
+refused_status_file="$state_dir/refused.json"
+write_refused_status() {
+  local temporary
+  command -v jq >/dev/null || return 0
+  if [[ ! -e "$state_dir" && ! -L "$state_dir" ]]; then mkdir -m 700 -- "$state_dir" 2>/dev/null || return 0; fi
+  retention_private_directory "$state_dir" || return 0
+  [[ ! -L "$refused_status_file" && ( ! -e "$refused_status_file" || -f "$refused_status_file" ) ]] || return 0
+  temporary=$(mktemp "$state_dir/.refused-XXXXXX" 2>/dev/null) || return 0
+  if ! jq -n --arg action "$1" --arg request_id "$2" --arg message "$3" --arg finished_at "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" '
+    {action: $action, request_id: $request_id, message: $message, finished_at: $finished_at}' > "$temporary" ||
+    ! mv -f -- "$temporary" "$refused_status_file"; then
+    rm -f -- "$temporary"
+  fi
+  return 0
+}
+# Prints the last refused background request for container_info, or null.
+refused_info() {
+  if command -v jq >/dev/null && retention_private_directory "$state_dir" && retention_private_file "$refused_status_file"; then
+    jq -ce 'select(type == "object") |
+      {action: (.action | strings), request_id: (.request_id | strings | select(test("^[0-9a-f]{32}$"))),
+       message: (.message | strings), finished_at: (.finished_at | strings)}' "$refused_status_file" 2>/dev/null && return 0
+  fi
+  printf 'null'
+}
+# Background actions take the request ID as their last argument. Usage: refuse_background_request ARGUMENT...
+refuse_background_request() {
+  local argument label
+  case "$action" in
+    upgrade|release_upgrade) label=Upgrade ;;
+    restore|backup_restore) label=Restore ;;
+    backup_now) label=Backup ;;
+    move) label=Move ;;
+    move_finish) label='Finish move' ;;
+    move_undo) label='Undo move' ;;
+    *) return 0 ;;
+  esac
+  for argument in "$@"; do
+    [[ "$argument" =~ $request_id_pattern ]] || continue
+    write_refused_status "$action" "$argument" "$container_busy_message"
+    container_log "$label" "Refused. $container_busy_message"
+    return 0
+  done
+  return 0
+}
 # Settings polls while locked is true. It does not read the status text.
 action_info() {
   local record locked=false
@@ -658,6 +704,7 @@ if ! flock -w 2 9; then
     action_started_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
     write_action_status failed 'Another Fluxer operation is in progress. Wait for it to finish.' 1
   fi
+  refuse_background_request "$@"
   fail 'Another Fluxer operation is in progress. Wait for it to finish.'
 fi
 lock_owned=true

@@ -388,6 +388,8 @@ class UnraidPhpLibraryTests(unittest.TestCase):
         info["operation"] = {"operation": "backup", "state": "completed", "phase": None, "message": "Backup saved: x.",
                              "request_id": REQUEST_ID, "started_at": "2026-12-02T03:00:00Z", "finished_at": "2026-12-02T03:01:00Z",
                              "password": FAKE_SECRET}
+        info["refused"] = {"action": "move", "request_id": REQUEST_ID, "message": "Another Fluxer operation is in progress.",
+                           "finished_at": "2026-12-02T04:00:02Z", "token": FAKE_SECRET}
         result = self.run_php([("normaliseContainerInfo", info)])[0]
         self.assertNotIn(FAKE_SECRET, json.dumps(result))
         self.assertEqual(sorted(result), sorted(CONTAINER_KEYS))
@@ -410,6 +412,9 @@ class UnraidPhpLibraryTests(unittest.TestCase):
         self.assertFalse(result["move"]["available"])
         self.assertEqual(result["tunnel_route"], {"service": "HTTP", "url": "fluxer:8080"})
         self.assertEqual(result["auto_upgrade"], {"enabled": False, "last_attempt": None})
+        self.assertEqual(result["refused"], {"action": "move", "request_id": REQUEST_ID,
+                                             "message": "Another Fluxer operation is in progress.",
+                                             "finished_at": "2026-12-02T04:00:02Z"})
 
     def test_container_info_falls_back_to_safe_values(self):
         broken = {
@@ -420,6 +425,7 @@ class UnraidPhpLibraryTests(unittest.TestCase):
             "move": {"state": "teleported", "available": "true"},
             "tunnel_route": {"service": "FTP", "url": "fluxer:8080"},
             "auto_upgrade": {"enabled": "false"},
+            "refused": {"action": "format_disk", "request_id": REQUEST_ID, "message": "No."},
         }
         empty, junk = self.run_php([("normaliseContainerInfo", None), ("normaliseContainerInfo", broken)])
         for result in (empty, junk):
@@ -435,6 +441,7 @@ class UnraidPhpLibraryTests(unittest.TestCase):
                                                   "moved_at": None, "left_out_settings": []})
                 self.assertIsNone(result["tunnel_route"])
                 self.assertIsNone(result["auto_upgrade"])
+                self.assertIsNone(result["refused"])
         # An upgrade is not available while another operation runs.
         info = container_info()
         info["operation"] = {"operation": "backup", "state": "running", "request_id": REQUEST_ID}
@@ -590,7 +597,8 @@ ACTIONS = [
     "auto_upgrade_set", "release_upgrade", "backup_now", "backup_settings", "backup_restore", "move_check", "move",
     "move_finish", "move_undo",
 ]
-CONTAINER_KEYS = ["layout", "setup", "data_folder", "domain", "release", "operation", "backups", "move", "tunnel_route", "auto_upgrade"]
+CONTAINER_KEYS = ["layout", "setup", "data_folder", "domain", "release", "operation", "backups", "move", "tunnel_route", "auto_upgrade",
+                  "refused"]
 IDLE_OPERATION = {"operation": None, "state": "idle", "phase": None, "message": "", "request_id": None,
                   "started_at": None, "finished_at": None}
 
@@ -611,6 +619,7 @@ def container_info():
         "move": {"state": "none", "available": True, "message": "", "data_folder": None, "moved_at": None, "left_out_settings": []},
         "tunnel_route": {"service": "HTTP", "url": "fluxer:8080"},
         "auto_upgrade": {"enabled": False, "last_attempt": None},
+        "refused": None,
     }
 
 

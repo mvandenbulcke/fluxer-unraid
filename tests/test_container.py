@@ -34,7 +34,7 @@ FLUXER_ENV = (
     "then select Upgrade Fluxer in Settings > Fluxer'\n"
 )
 INFO_KEYS = {"layout", "setup", "data_folder", "domain", "release", "operation", "backups", "move",
-             "tunnel_route", "auto_upgrade"}
+             "tunnel_route", "auto_upgrade", "refused"}
 OPERATION_KEYS = {"operation", "state", "phase", "message", "request_id", "started_at", "finished_at"}
 MOVE_KEYS = {"state", "available", "message", "data_folder", "moved_at", "left_out_settings"}
 ISO_TIME = re.compile(r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
@@ -795,6 +795,35 @@ class InfoTests(ContainerTestCase):
         move = self.info()["move"]
         self.assertEqual(move, {"state": "moved", "available": False, "message": "Moved.", "data_folder": str(self.data),
                                 "moved_at": "2026-12-02T08:00:00Z", "left_out_settings": ["MY_OWN_KEY", "FLUXER_OTHER"]})
+
+    def test_refused_background_request_is_recorded_for_settings(self):
+        self.setup_instance()
+        self.assertIsNone(self.info()["refused"])
+        holder = {"operation": "backup", "state": "running", "phase": "backing_up", "message": "Saving a backup.",
+                  "request_id": OTHER_REQUEST_ID, "started_at": "2026-12-02T04:00:00Z", "finished_at": None}
+        self.write_state_file("operation.json", holder)
+        self.hold_lock()
+        for args, label in ((("release_upgrade", BUNDLED), "Upgrade"), (("backup_now",), "Backup"),
+                            (("backup_restore", "data/" + backup_name("20261201-030000")), "Restore"),
+                            (("move", str(self.data)), "Move"), (("move_finish",), "Finish move"),
+                            (("move_undo",), "Undo move"), (("upgrade", "2026.1124.80040"), "Upgrade"),
+                            (("restore", "backup-abcdef"), "Restore")):
+            with self.subTest(args=args):
+                request_id = f"{len(args[0]):032x}"
+                result = self.failure(*args, request_id, message=BUSY)
+                self.assertRegex(result.stdout, rf"^{DATED} {label}: Refused. {re.escape(BUSY)}\n$")
+                refused = self.info()["refused"]
+                self.assertEqual({key: refused[key] for key in ("action", "request_id", "message")},
+                                 {"action": args[0], "request_id": request_id, "message": BUSY})
+                self.assertRegex(refused["finished_at"], ISO_TIME)
+                self.assertEqual(stat.S_IMODE((self.base / "state/refused.json").stat().st_mode), 0o600)
+                self.assertEqual(self.operation_file(), holder, "The record of the running operation stays")
+        # Without a request ID, as from a terminal, nothing is recorded.
+        (self.base / "state/refused.json").unlink()
+        self.failure("backup_now", message=BUSY)
+        self.assertIsNone(self.info()["refused"])
+        self.failure("stop", REQUEST_ID, message=BUSY)
+        self.assertIsNone(self.info()["refused"], "Start and Stop report in action.json")
 
     def setup_layout_for_move(self):
         self.container.mkdir(mode=0o700, exist_ok=True)

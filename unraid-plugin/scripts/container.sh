@@ -3,7 +3,7 @@
 # container ("container" layout) in container_dir, next to the classic project in project_dir.
 # From fluxerctl: container_dir, project_dir, plugin_dir, lock_file, lock_owned, start_timeout, fail
 # (which also sets operation_failure), notify_failure, env_value, compose_available, check_runtime,
-# lock_held, action_step, action_message, action_name and the test settings container_pools_dir,
+# lock_held, action_step, action_message, action_name, refused_info and the test settings container_pools_dir,
 # container_shares_dir, container_data_owner, container_poll_interval and container_wait_cap.
 # From upgrade.sh: upgrade_mount_root, valid_release, release_before and upgrade_free_space.
 # From retention.sh: retention_array_available. From redact.sh: redact_output.
@@ -1586,9 +1586,9 @@ container_setup_json() {
 }
 
 container_info() {
-  local layout setup data='' domain='' release operation backups move route auto
+  local layout setup data='' domain='' release operation backups move route auto refused
   if ! command -v jq >/dev/null; then
-    printf '%s\n' '{"layout":null,"setup":{"pools":[],"suggested":null},"data_folder":null,"domain":null,"release":{"installed":null,"bundled":null,"available":false,"message":"Fluxer needs jq."},"operation":{"operation":null,"state":"idle","phase":null,"message":"","request_id":null,"started_at":null,"finished_at":null},"backups":{"schedule":null,"keep":null,"copy_folder":"","copy_keep":null,"list":[]},"move":{"state":"none","available":false,"message":"","data_folder":null,"moved_at":null,"left_out_settings":[]},"tunnel_route":{"service":"HTTP","url":"fluxer:8080"},"auto_upgrade":{"enabled":false,"last_attempt":null}}'
+    printf '%s\n' '{"layout":null,"setup":{"pools":[],"suggested":null},"data_folder":null,"domain":null,"release":{"installed":null,"bundled":null,"available":false,"message":"Fluxer needs jq."},"operation":{"operation":null,"state":"idle","phase":null,"message":"","request_id":null,"started_at":null,"finished_at":null},"backups":{"schedule":null,"keep":null,"copy_folder":"","copy_keep":null,"list":[]},"move":{"state":"none","available":false,"message":"","data_folder":null,"moved_at":null,"left_out_settings":[]},"tunnel_route":{"service":"HTTP","url":"fluxer:8080"},"auto_upgrade":{"enabled":false,"last_attempt":null},"refused":null}'
     return 0
   fi
   layout=$(fluxer_layout)
@@ -1609,10 +1609,11 @@ container_info() {
   backups=$(container_backups_json "$layout") || backups='{"schedule":null,"keep":null,"copy_folder":"","copy_keep":null,"list":[]}'
   move=$(move_info_json 2>/dev/null) || move='{"state":"none","available":false,"message":"","data_folder":null,"moved_at":null,"left_out_settings":[]}'
   auto=$(auto_upgrade_layout_info "$layout" 2>/dev/null) || auto='{"enabled":false,"last_attempt":null}'
+  refused=$(refused_info) || refused=null
   jq -n --arg layout "$layout" --argjson setup "$setup" --arg data "$data" --arg domain "$domain" \
     --argjson release "$release" --argjson operation "$operation" --argjson backups "$backups" \
-    --argjson move "$move" --argjson route "$route" --argjson auto "$auto" '
+    --argjson move "$move" --argjson route "$route" --argjson auto "$auto" --argjson refused "$refused" '
     {layout: $layout, setup: $setup, data_folder: ($data | select(length > 0) // null),
      domain: ($domain | select(length > 0) // null), release: $release, operation: $operation,
-     backups: $backups, move: $move, tunnel_route: $route, auto_upgrade: $auto}'
+     backups: $backups, move: $move, tunnel_route: $route, auto_upgrade: $auto, refused: $refused}'
 }
