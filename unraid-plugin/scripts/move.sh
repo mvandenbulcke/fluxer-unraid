@@ -2,7 +2,8 @@
 # fluxerctl sources this library after container.sh. It moves a classic project to the single container
 # and keeps the old containers and their data until the owner finishes the move or undoes it.
 # From fluxerctl: project_dir, container_dir, fail, env_value, check_runtime, check_project_ownership,
-# project_real_path, enter_project_dir, check_project_dir_entered, compose_available and lock_held.
+# project_real_path, project_privacy_error, check_project_privacy, enter_project_dir, check_project_dir_entered,
+# compose_available and lock_held.
 # From upgrade.sh: upgrade_dir, upgrade_bundle, upgrade_pending, release_version, upgrade_compose_files,
 # upgrade_stop_timeout, upgrade_wait_timeout, upgrade_free_space, share_backing_folders, check_copy_space,
 # check_backup_source, remove_interrupted_copies, upgrade_dir_is_private and sync_upgrade_storage.
@@ -88,8 +89,20 @@ move_redact_classic() {
 }
 
 # Runs docker compose in the old project folder. The output goes to the log without secret values.
+# Compose runs the project files as root, so it starts the old containers only from a private folder,
+# as Start does. Stopping them never waits for that check.
 move_classic_compose() {
-  ( cd -- "$project_dir" && check_project_dir_entered && container_logged docker compose "$@" )
+  ( cd -- "$project_dir" && check_project_dir_entered && { [[ "$1" != up ]] || move_classic_private; } &&
+    container_logged docker compose "$@" )
+}
+
+# Succeeds when other users cannot change the entered old project folder. Logs why not.
+move_classic_private() {
+  local error
+  error=$(project_privacy_error entered)
+  [[ -n "$error" ]] || return 0
+  container_log "$operation_label" "$error"
+  return 1
 }
 
 # Puts back the marker that starts the old containers after a reboot.
@@ -851,6 +864,8 @@ move_undo() {
   [[ -f "$project_dir/.env" && ! -L "$project_dir/.env" ]] ||
     fail "The old settings file $project_dir/.env is missing, so the old containers cannot start."
   compose_available || fail 'Install Compose Manager Plus to manage Fluxer.'
+  # Undo can run days after the move. Check the old project as Start does, before anything changes.
+  check_project_privacy
   move_redact_classic
   record=$(container_read_json "$container_move_file")
   data=$(jq -r '.data_folder | strings' <<< "$record") || data=''

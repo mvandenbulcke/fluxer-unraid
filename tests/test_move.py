@@ -620,6 +620,29 @@ class UndoTests(MoveTestCase):
         self.assertEqual((self.move_record()["state"], self.operation_file()["state"]), ("undone", "completed"))
         self.assertEqual(self.info()["layout"], "classic")
 
+    def test_undo_checks_the_old_project_folder_like_start(self):
+        self.move()
+        self.clear_docker_log()
+        (self.project / "docker-compose.yml").chmod(0o666)
+        result = self.undo(ok=False)
+        self.assertIn("Other users can read or change files in the Fluxer project folder.", result.stderr)
+        self.assertIn("Other users can read or change files", self.operation_file()["message"])
+        self.assertEqual(self.significant_calls(), [], "Undo changes nothing")
+        self.assertEqual(self.move_record()["state"], "moved")
+        self.assertEqual(self.container_state()["status"], "running")
+        self.assertTrue(self.data.exists())
+        (self.project / "docker-compose.yml").chmod(0o644)
+        self.undo()
+        self.assertEqual(self.classic_running(), sorted(CLASSIC_SERVICES))
+
+    def test_rollback_does_not_start_an_old_project_that_others_can_change(self):
+        self.scenario(import_fail=True, open_classic_file="docker-compose.yml")
+        result = self.move(ok=False)
+        self.assertEqual([event["services"] for event in self.events("classic_up")], [list(CLASSIC_INFRA)],
+                         "The rollback does not start the old containers")
+        self.assertRegex(result.stdout, rf"{DATED} Move: Other users can read or change files in the Fluxer project folder\.")
+        self.assertIn("The old containers did not start again.", self.move_record()["message"])
+
     def test_undo_reports_old_containers_that_do_not_start(self):
         self.move()
         self.scenario(classic_up_fail="all")

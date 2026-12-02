@@ -39,6 +39,7 @@ Scenario keys of the classic project and the move (MoveFixture sets up the class
   import_fail              fluxerd import exits 1 after it printed secret values on stderr
   import_output            the text that fluxerd import prints on stdout in place of the archive path
   kill_at                  "import": fluxerd import writes its archive, then kills the controller (FAKE_KILL_PID)
+  open_classic_file        a file of the classic project that fluxerd import makes writable for all users
 """
 
 import contextlib
@@ -849,6 +850,9 @@ class FakeDocker:
         if "compose.move.yaml" not in files or len(details["infra_running"]) != len(CLASSIC_INFRA):
             self.err("import: cannot reach postgres:5432 on the old network")
             return 1
+        if self.scenario.get("open_classic_file"):
+            # Like a change of the share permissions while the move runs.
+            (Path(classic["api"]["working_dir"]) / self.scenario["open_classic_file"]).chmod(0o666)
         if self.scenario.get("import_fail"):
             self.err("import: copying the uploads failed")
             return 1
