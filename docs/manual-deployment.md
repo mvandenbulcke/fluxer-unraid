@@ -216,13 +216,16 @@ Local checks cover the upstream archive checksum, script syntax, secret creation
 | Voice and video | The operator reports success |
 | Text chat | Unconfirmed after a possible desktop delay |
 | Certificate renewal through the VPN alone | Not yet tested |
-| Guided upgrade, added in plugin 2026.11.15.1 | Not yet tested on Unraid |
-| Backup restore, added in plugin 2026.11.15.2 | Not yet tested on Unraid |
-| Backup retention, added in plugin 2026.11.15.2 | Not yet tested on Unraid |
-| Automatic upgrades, added in plugin 2026.11.15.2 | Not yet tested on Unraid |
-| Changes under **Unreleased** in the [changelog](../CHANGELOG.md) | Not yet tested on Unraid |
+| Plugin update from 2026.11.15.2, **Start Fluxer**, and 21 container health checks | Passed with a test build of 2026.12.02.2 on Unraid 7.3.4 on December 2, 2026. Start replaced the managed ingress file and recreated Traefik and Cloudflare Tunnel. |
+| Guided upgrade from Fluxer `2026.1114.195738` to `2026.1124.80040` | Passed twice on December 2, 2026. Each run took 63 to 93 seconds, with about one minute offline. |
+| Backup restore | Passed on December 2, 2026. It restored `2026.1114.195738` from the upgrade backup in 93 seconds and kept the replaced project. |
+| Guided upgrade from Fluxer `2026.1102.205049` | Not yet tested on Unraid |
+| Automatic start after Docker starts | Not yet tested on Unraid |
+| Backup retention and the daily cleanup | Not yet tested on Unraid |
+| Automatic upgrades and the daily upgrade check | Not yet tested on Unraid |
+| Daily certificate check and alert | Not yet tested on Unraid |
 
-The public HTTPS setup wizard loads. These public checks passed:
+The public HTTPS setup wizard loads. These public checks passed. On December 2, 2026, the first three also returned HTTP 200 after each Start, upgrade, and restore.
 
 | Check | Observed result |
 | --- | --- |

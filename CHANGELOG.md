@@ -4,18 +4,46 @@ Unraid® is a registered trademark of Lime Technology, Inc. This application is 
 
 Each version has an exact heading for the package builder. Release notes separate package changes from runtime test results. Changes for the next release wait under **Unreleased**. The builder never ships that section. Rename it to the release version before the release build.
 
-## Unreleased
+## 2026.12.02.2
 
-These changes are not yet tested on Unraid.
+A test build of this release passed on Unraid 7.3.4 on December 2, 2026. Only messages and guides changed after that build. The test covered the install over 2026.11.15.2, **Start Fluxer**, the guided upgrade from Fluxer `2026.1114.195738` to `2026.1124.80040`, a restore of that upgrade's backup, and a second upgrade. Each step passed the container health checks, and the public checks returned HTTP 200. Not yet tested on Unraid: the upgrade from `2026.1102.205049`, automatic start after Docker starts, the daily upgrade, cleanup and certificate jobs, and certificate renewal.
+
+**Fluxer release**
 
 - Bundle Fluxer release `2026.1124.80040`, the last release with the multi-container layout. It updates the images and adds no settings. Fluxer releases from `2026.1127` run as one container and are not supported yet.
 - The guided and scheduled upgrades now upgrade `2026.1102.205049` and `2026.1114.195738` to the bundled release. Releases with a time that has fewer than six digits, such as `2026.1124.80040`, are read and ordered correctly.
 - The upgrade ignores the SELinux relabel option `:z` that Fluxer now adds to its mounts, because it does not change which folders the containers use.
-- Traefik reads one fixed route from the Compose file and no longer mounts the Docker socket. **Start Fluxer** updates the managed ingress file and recreates Traefik and Cloudflare Tunnel. A new domain in `.env` also recreates Traefik, so it uses the new route.
-- Pin the Traefik and cloudflared images by digest. Add memory limits, and use the restart and log settings of the other services.
+
+**Upgrade, restore, and backups**
+
+- Check free space before the upgrade backup and the restore copy, before Fluxer stops.
+- Create the recovery marker just before an upgrade or restore changes the project. If either stops earlier, **Start Fluxer** and automatic start work again.
+- Remove the temporary folders that an interrupted upgrade or restore leaves behind.
+- Block the guided and scheduled upgrade when the new release adds settings that the project does not have.
+- Offer the guided upgrade only after **Start Fluxer** has installed the bundled ingress file and applied saved tokens, and while the project folder passes its checks.
+- Record every failed upgrade as the last attempted release. The scheduled job does not retry it.
+- Skip the scheduled upgrade, without using its attempt, while the project is not ready for it.
+- Log scheduled upgrade and backup cleanup results to `/var/log/fluxer-unraid.log`, with the date. This includes a run skipped while another operation runs. Send an Unraid alert when a scheduled upgrade or a backup removal fails.
+- Stop the containers that Docker restarts at boot while recovery is pending.
+- List every project that a restore moved aside, with its origin.
+- Show why a backup cannot be restored, such as another NAS address or a project folder on a separate file system.
+- Report the real reason when an upgrade or restore fails.
+- Stop the restored containers after a failed restore on Unraid 7.0 and 7.1.
+- Keep the most recent backup when the NAS clock is wrong. Skip cleanup when a backup has a future time.
+- Remove the images that only the previous release used after a successful upgrade.
+- Support an appdata share that is an exclusive share.
+- Flush all file systems at each upgrade, restore, and cleanup step. The `/mnt/user` share ignored the earlier flush.
+
+**Security**
+
 - Refuse Start, automatic start, and upgrades when other users can change the project folder, or when it contains a symbolic link. The message shows the command that fixes the permissions. The command skips symbolic links and also makes the Traefik certificate file private again.
 - Start, automatic start, setup, and the upgrade use the project folder that they checked. They stop when the folder is moved or replaced while they run.
 - Make an empty project folder private when you save setup.
+- Traefik reads one fixed route from the Compose file and no longer mounts the Docker socket. **Start Fluxer** updates the managed ingress file and recreates Traefik and Cloudflare Tunnel. A new domain in `.env` also recreates Traefik, so it uses the new route.
+- Pin the Traefik and cloudflared images by digest. Add memory limits, and use the restart and log settings of the other services.
+
+**Start, Stop, and Settings**
+
 - Show the last Start, Stop, or automatic start result under the buttons. Write dated results to `/var/log/fluxer-unraid.log`. When the check refuses a Start, hide the older result.
 - Stop a start that does not finish within 45 minutes. Ctrl-C stops a start that runs in a terminal.
 - Keep Fluxer stopped when a Stop runs while automatic start waits.
@@ -23,23 +51,7 @@ These changes are not yet tested on Unraid.
 - Give each container 60 seconds to stop. Wait up to 600 seconds for health checks after an upgrade or restore.
 - Show the Docker status of each container, the data folder, array disk warnings, and the certificate end date.
 - Warn in the status box when CA Docker Auto Update includes the Fluxer containers. It stops and starts them one by one in name order, so services start before the database they need.
-- Explain how an exclusive `appdata` share keeps the database off the `/mnt/user` share file system, which slows chat.
 - Check the certificate daily at 04:30 and send an Unraid alert when it expires within 20 days.
-- Check free space before the upgrade backup and the restore copy, before Fluxer stops.
-- Create the recovery marker just before an upgrade or restore changes the project. If either stops earlier, **Start Fluxer** and automatic start work again.
-- Remove the temporary folders that an interrupted upgrade or restore leaves behind.
-- Block the guided and scheduled upgrade when the new release adds settings that the project does not have.
-- Offer the guided upgrade only after **Start Fluxer** has installed the bundled ingress file and applied saved tokens, and while the project folder passes its checks.
-- Record every failed upgrade as the last attempted release. The scheduled job does not retry it.
-- Log scheduled upgrade and backup cleanup results to `/var/log/fluxer-unraid.log`, with the date. This includes a run skipped while another operation runs. Send an Unraid alert when a scheduled upgrade or a backup removal fails.
-- Skip the scheduled upgrade, without using its attempt, while the project is not ready for it.
-- Stop the containers that Docker restarts at boot while recovery is pending.
-- List every project that a restore moved aside, with its origin.
-- Show why a backup cannot be restored, such as another NAS address or a project folder on a separate file system.
-- Report the real reason when an upgrade or restore fails.
-- Keep the most recent backup when the NAS clock is wrong. Skip cleanup when a backup has a future time.
-- Remove the images that only the previous release used after a successful upgrade.
-- Support an appdata share that is an exclusive share.
 - Show backup times in the time zone of the browser.
 - Show each result next to the button that started it.
 - Name the field in token errors, and accept a pasted cloudflared command. **Save tokens** with both fields empty is refused.
@@ -49,14 +61,16 @@ These changes are not yet tested on Unraid.
 - Link Settings to the documentation, and the upgrade and restore cards to the manual guides.
 - Read quoted values in `.env` like Docker Compose.
 - Recreate Traefik and Cloudflare Tunnel on Start only when saved tokens changed and the containers exist.
-- Flush all file systems at each upgrade, restore, and cleanup step. The `/mnt/user` share ignored the earlier flush.
 - Add the system folders to `PATH`, so the daily jobs find tools such as `ip`.
 - Name the bundled file in the message about local ingress changes. Report backups that exist but cannot be used.
-- Stop the restored containers after a failed restore on Unraid 7.0 and 7.1.
+- Give the `certs`, `ca`, `caddy.d`, and `caddy.d/sites` folders mode 755 in new projects.
+
+**Plugin package and guides**
+
 - Wait for a running Fluxer operation before a plugin update. Remove files and archives that the new release no longer uses. Plugin removal also deletes the package archives and the plugin folder on the boot device.
 - Block Unraid 8 in the plugin manifest.
-- Give the `certs`, `ca`, `caddy.d`, and `caddy.d/sites` folders mode 755 in new projects.
 - Check the release version order, run the checks on two Ubuntu versions, and publish from a separate job. Release notes include every unpublished version after the latest release. The last part of the version runs from 1 to 9.
+- Explain how an exclusive `appdata` share keeps the database off the `/mnt/user` share file system, which slows chat.
 - Add a table of error messages and their fixes, and guides to change settings, remove Fluxer, and free backup space.
 
 ## 2026.11.15.2
