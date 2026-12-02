@@ -36,6 +36,8 @@ container_redact_extra=()
 # The label of the dated log lines that the current action writes.
 container_log_label=Start
 container_data=''
+# The file name of the backup that a restore uses. The plugin never deletes it as an older plugin backup.
+container_backup_protected=''
 
 container_log() { printf '%s %s: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" "$2" >&8; }
 
@@ -720,6 +722,10 @@ container_setup_cleanup() {
     if [[ "$container_data_created" == true ]]; then rmdir -- "$container_setup_data" 2>/dev/null; fi
     if [[ "$container_setup_created" == true ]]; then
       cd / && rm -rf --one-file-system -- "$container_dir"
+    elif [[ "$container_setup_emptied" == true ]] && cd -- "$container_dir" 2>/dev/null &&
+      [[ ! -L "$container_dir" && "$container_dir" -ef . ]]; then
+      # The folder was empty before the setup. Leave it empty, so that the next setup can use it.
+      find . -mindepth 1 -maxdepth 1 -exec rm -rf --one-file-system -- {} +
     fi
   fi
   exit "$code"
@@ -729,6 +735,7 @@ container_setup_cleanup() {
 container_setup() {
   local domain=$1 data=$2 nas=$3 error layout
   container_setup_created=false
+  container_setup_emptied=false
   container_data_created=false
   container_setup_data=$data
   layout=$(fluxer_layout)
@@ -752,6 +759,7 @@ container_setup() {
     if ! chown -h -- "$(id -u):$(id -g)" "$container_dir" || ! chmod 700 -- "$container_dir"; then
       fail 'Cannot make the empty Fluxer folder private.'
     fi
+    container_setup_emptied=true
   elif [[ -d "$container_dir" && ! -L "$container_dir" ]]; then
     fail "The folder $container_dir already has files. Move them away, then retry."
   fi
@@ -1253,13 +1261,18 @@ container_backup_settings_json() {
 }
 
 # Adds a backup that the plugin made and deletes the older plugin backups beyond the newest 3.
-# Never deletes other backups. Usage: container_record_plugin_backup FILE
+# Never deletes other backups, or the backup in container_backup_protected that a restore is about to use.
+# Usage: container_record_plugin_backup FILE
 container_record_plugin_backup() {
   local file=$1 settings name kept=() removed=() json index=0
   settings=$(container_backup_settings_json)
   while IFS= read -r name; do
     [[ -n "$name" ]] || continue
-    if (( index < container_plugin_backups_kept )); then kept+=("$name"); else removed+=("$name"); fi
+    if (( index < container_plugin_backups_kept )) || [[ "$name" == "${container_backup_protected:-}" ]]; then
+      kept+=("$name")
+    else
+      removed+=("$name")
+    fi
     index=$((index + 1))
   done < <({ jq -r '.plugin_backups[]' <<< "$settings"; printf '%s\n' "$file"; } | sort -u |
     while IFS= read -r name; do printf '%s\t%s\n' "$(container_backup_key "$name")" "$name"; done | LC_ALL=C sort -r | cut -f 2)
@@ -1534,6 +1547,8 @@ container_backup_restore() {
   when=$(container_backup_local_time "$file")
   if container_running; then
     container_restore_was_running=true
+    # The safety backup can push the chosen backup out of the newest plugin backups. Keep its file.
+    if [[ "$kind" == data ]]; then container_backup_protected=$file; fi
     operation_set_phase backing_up 'Saving a safety backup of the current data.'
     container_make_backup || fail "The safety backup failed, so the restore did not start. $container_backup_error"
     container_restore_safety=$container_backup_file

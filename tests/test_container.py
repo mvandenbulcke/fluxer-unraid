@@ -426,6 +426,18 @@ class SetupTests(ContainerTestCase):
         self.failure("setup", DOMAIN, str(self.data), NAS_IP, message="The bundled release file is missing or invalid.")
         self.assertFalse(self.container.exists())
 
+    def test_failed_setup_leaves_an_empty_folder_empty(self):
+        self.container.mkdir(parents=True)
+        self.container.chmod(0o777)
+        (self.plugin / "container/compose.yaml").unlink()
+        self.failure("setup", DOMAIN, str(self.data), NAS_IP, message="The bundled compose.yaml is missing.")
+        self.assertEqual(list(self.container.iterdir()), [])
+        self.assertFalse(self.data.exists())
+        self.assertEqual(self.info()["layout"], "none")
+        shutil.copy2(BUNDLE / "compose.yaml", self.plugin / "container/compose.yaml")
+        self.success("setup", DOMAIN, str(self.data), NAS_IP)
+        self.assertEqual(self.info()["layout"], "container")
+
     def test_setup_waits_for_the_lock(self):
         self.hold_lock()
         self.failure("setup", DOMAIN, str(self.data), NAS_IP, message=BUSY)
@@ -1185,6 +1197,24 @@ class BackupTests(ContainerTestCase):
         self.assertEqual(self.plugin_backups(), [safety])
         self.assertEqual(self.container_state()["status"], "running")
         self.assertEqual(self.info()["release"]["installed"], BUNDLED, "Restores do not change the release")
+
+    def test_restore_keeps_the_oldest_plugin_backup_that_it_restores(self):
+        names = [backup_name(f"202612{day:02d}-100000") for day in (1, 2, 3)]
+        safety = backup_name("20261204-100000")
+        self.scenario(backup_names=[*names, safety])
+        for _ in names:
+            self.success("backup_now")
+        result = self.restore(f"data/{names[0]}")
+        self.assertEqual([event["archive"] for event in self.events("run_restore")], [f"/var/lib/fluxer/backups/{names[0]}"])
+        self.assertTrue((self.data / "backups" / names[0]).exists(), "The restored backup stays")
+        self.assertNotIn(f"Removed the older plugin backup {names[0]}.", result.stdout)
+        self.assertEqual(self.plugin_backups(), [safety, names[2], names[1], names[0]])
+        self.assertEqual(self.operation_file()["state"], "completed")
+        # The next backup removes it like any other older plugin backup.
+        self.scenario(backup_names=[backup_name("20261205-100000")])
+        self.success("backup_now")
+        self.assertEqual(self.plugin_backups(), [backup_name("20261205-100000"), safety, names[2]])
+        self.assertFalse((self.data / "backups" / names[0]).exists())
 
     def test_restore_from_the_copy_folder_streams_the_file(self):
         copy = self.mnt / "user/backups/fluxer"

@@ -783,6 +783,11 @@ class FakeDocker:
                 details.update(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
             self.event("run_restore", files=files, **details)
             self.noise(project_dir)
+            # The archive is a path inside the container, where the data folder is /var/lib/fluxer.
+            if archive != "-" and not (archive.startswith("/var/lib/fluxer/") and (
+                    Path(values["FLUXER_DATA_FOLDER"]) / archive[len("/var/lib/fluxer/"):]).is_file()):
+                self.err(f"fluxerd restore: open {archive}: no such file or directory")
+                return 1
             if (Path(archive).name if archive != "-" else "-") in self.scenario.get("restore_fail", []):
                 self.err("fluxerd restore: the backup comes from a newer release")
                 return 1
