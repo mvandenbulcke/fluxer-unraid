@@ -88,7 +88,7 @@ Markdown="false"
     <table class="unraid" role="presentation"><thead><tr><td role="heading" aria-level="3">Backup retention</td></tr></thead></table>
     <dl><dt><label for="fluxer-retention-days">Retention period (days):</label></dt><dd>
       <input id="fluxer-retention-days" name="days" type="number" min="0" max="3650" step="1" required disabled>
-      <p>Use 0 to keep all backups. Cleanup runs daily at 04:15 in the NAS time zone.</p>
+      <p>The default is 30 days. Use 0 to keep all backups. Cleanup runs daily at 04:15 in the NAS time zone.</p>
       <p>Cleanup keeps the newest complete backup, older backups without a completion record, and projects preserved by a restore.</p>
       <p>Cleanup logs each removed backup and each skipped run in /var/log/fluxer-unraid.log.</p>
     </dd></dl>

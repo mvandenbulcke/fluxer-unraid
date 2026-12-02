@@ -6,6 +6,8 @@
 
 retention_days_file="$upgrade_dir/retention-days"
 retention_marker=.fluxer-retention.json
+# Without a saved setting, cleanup removes backups older than this. A saved 0 keeps every backup.
+retention_default_days=30
 
 # Tests set FLUXER_ARRAY_MOUNT to check the array with another project folder.
 retention_array_available() {
@@ -25,9 +27,14 @@ valid_retention_days() { [[ "$1" =~ ^(0|[1-9][0-9]{0,3})$ ]] && (( $1 <= 3650 ))
 
 retention_get_days() {
   local days=''
+  if [[ ! -e "$retention_days_file" && ! -L "$retention_days_file" ]]; then
+    printf '%s\n' "$retention_default_days"
+    return 0
+  fi
   if upgrade_dir_is_private && retention_private_file "$retention_days_file"; then
     days=$(< "$retention_days_file")
   fi
+  # A saved setting that cannot be read safely could be 0, so it keeps every backup.
   if valid_retention_days "$days"; then printf '%s\n' "$days"; else printf '0\n'; fi
 }
 

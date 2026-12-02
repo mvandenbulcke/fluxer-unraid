@@ -63,12 +63,45 @@ class UnraidRetentionTests(UnraidUpgradeFixture, unittest.TestCase):
         future = int(time.time()) + 40 * 86400
         self.write_executable(self.base / "bin/date", f"#!/bin/sh\necho {future}\n")
 
-    def test_retention_defaults_to_keep_all_and_rejects_invalid_days(self):
-        self.assertEqual(json.loads(self.success("retention_info")), {"days": 0})
+    def test_retention_defaults_to_30_days_and_rejects_invalid_days(self):
+        self.assertEqual(json.loads(self.success("retention_info")), {"days": 30})
         for value in ("-1", "01", "1e2", "3651"):
             with self.subTest(value=value):
                 self.assertNotEqual(self.call("retention_set", value).returncode, 0)
+        self.assertEqual(json.loads(self.success("retention_info")), {"days": 30})
+        self.assertFalse((self.backups / "retention-days").exists())
+        self.assertEqual(json.loads(self.success("retention_set", "0")), {"days": 0})
         self.assertEqual(json.loads(self.success("retention_info")), {"days": 0})
+
+    def test_cleanup_without_a_saved_setting_removes_backups_older_than_30_days(self):
+        marked = self.marked_backup()
+        legacy = self.legacy_backup(marked, "backup-Leg123")
+        self.success("retention_cleanup")
+        self.assertTrue(marked.is_dir(), "A backup from today is newer than 30 days.")
+        self.advance_clock()
+        output = self.success("retention_cleanup")
+        self.assertFalse(marked.exists())
+        self.assertIn(f"Backup retention: Removed {marked.parent.name} (Fluxer {SOURCE}, created 20", output)
+        self.assertTrue(legacy.is_dir(), "The newest complete backup should survive expiry.")
+        self.assertFalse((self.backups / "retention-days").exists(), "Cleanup does not save the default.")
+
+    def test_unsafe_retention_setting_keeps_every_backup(self):
+        # Cleanup cannot trust a setting that other users can change. It could have been 0.
+        marked = self.marked_backup()
+        self.legacy_backup(marked, "backup-Leg123")
+        self.advance_clock()
+        setting = self.backups / "retention-days"
+        for contents, mode in (("30\n", 0o644), ("thirty\n", 0o600)):
+            with self.subTest(contents=contents, mode=oct(mode)):
+                setting.write_text(contents)
+                setting.chmod(mode)
+                self.assertEqual(json.loads(self.success("retention_info")), {"days": 0})
+                self.success("retention_cleanup")
+                self.assertTrue(marked.is_dir())
+        setting.write_text("30\n")
+        self.assertEqual(json.loads(self.success("retention_info")), {"days": 30})
+        self.success("retention_cleanup")
+        self.assertFalse(marked.exists())
 
     def test_cleanup_keeps_latest_and_never_prunes_unmarked_or_preserved_data(self):
         marked = self.marked_backup()
@@ -95,6 +128,8 @@ class UnraidRetentionTests(UnraidUpgradeFixture, unittest.TestCase):
         marked = self.marked_backup()
         self.legacy_backup(marked, "backup-Leg123")
         self.advance_clock()
+        # A saved 0 keeps every backup.
+        self.success("retention_set", "0")
         self.success("retention_cleanup")
         self.assertTrue(marked.is_dir())
         self.success("retention_set", "30")
