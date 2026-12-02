@@ -10,7 +10,64 @@ Community Applications received the submission on November 3, 2026. This reposit
 
 The [GitHub release page](https://github.com/mvandenbulcke/fluxer-unraid/releases) records the current public version. [CHANGELOG.md](CHANGELOG.md) records the changes in each version, and the **Unreleased** section holds changes for the next one. The [test record](docs/manual-deployment.md#checks) lists what was tested on Unraid and what was not. Update that record, not this guide, after each Unraid test. Release builds and Apps submission use the steps below.
 
+## Package contents
+
+The package carries two Fluxer layouts:
+
+| Files | Layout | Purpose |
+| --- | --- | --- |
+| `unraid-plugin/container/compose.yaml` | Single container | The managed Compose file of every new install. **Start Fluxer** copies it to `/mnt/user/appdata/fluxer-container`. |
+| `unraid-plugin/container/compose.move.yaml` | Single container | An extra Compose file that only the move uses. It joins the new container to the old network for `fluxerd import`. |
+| `unraid-plugin/container/release.json` | Single container | The bundled Fluxer release, its image, and the cloudflared image, each pinned by digest |
+| `unraid-plugin/scripts/container.sh` and `move.sh` | Single container | The controller code for the single container and the move |
+| The upstream bundle at the top of the repository, `UPSTREAM.json`, `unraid-plugin/upgrade.tsv`, and `unraid-plugin/managed-ingress.txt` | Classic | The old set of containers, its guided upgrade, and the managed ingress file |
+
+The builder packages every file in `unraid-plugin/` with a known file type, so new files in `unraid-plugin/container/` need no builder change. A guide in `docs/` needs a line in `REQUIRED_BUNDLE_FILES` in `tools/build-unraid-plugin.py`, and a matching entry in `FIXTURE_FILES` in `tests/test_unraid_package.py`. The builder does not read `release.json`. The package tests check its format.
+
+`release.json` looks like this:
+
+```json
+{
+  "release": "2026.1201.184727",
+  "image": "ghcr.io/fluxerapp/fluxer:2026.1201.184727@sha256:<index digest>",
+  "cloudflared": "cloudflare/cloudflared:2026.10.3@sha256:<index digest>",
+  "source_commit": "<upstream commit of the release>",
+  "checked_on": "2026-12-02"
+}
+```
+
+The tag in `image` must equal `release`. The controller refuses a file with another layout, and Settings then asks to reinstall the plugin. Setup, the move, and **Upgrade Fluxer** write `release`, `image`, and `cloudflared` to the `.env` of the single container. `source_commit` and `checked_on` record the review for maintainers.
+
+## Bump the single container release
+
+1. Pick the upstream release, such as `2026.1201.184727`. Read its release notes and upstream's [upgrade guide](https://docs.fluxer.com/operator/upgrades/). Note new settings, changed mounts or ports, and steps that the owner must take.
+2. Get the multi-architecture index digest of the image:
+
+   ```bash
+   docker buildx imagetools inspect ghcr.io/fluxerapp/fluxer:2026.1201.184727
+   ```
+
+   Use the `Digest:` line at the top, not the digest of one platform.
+3. Compare upstream's Compose file of that release, such as the one in its [Unraid guide](https://docs.fluxer.com/operator/platforms/unraid/), with `unraid-plugin/container/compose.yaml`. Keep the project name `fluxer-container`, the container names `fluxer` and `fluxer-cloudflared`, the bind mount of `${FLUXER_DATA_FOLDER}` at `/var/lib/fluxer`, the `${FLUXER_IMAGE}` and `${CLOUDFLARED_IMAGE}` images, and the call ports on `${FLUXER_NAS_IP}`. **Start Fluxer** refuses a configuration with another project name, other container names, or another data mount.
+4. Change `compose.yaml` only when the release needs it. On the next **Start Fluxer**, each install whose `compose.yaml` differs from the bundled file gets the new file. The plugin keeps the old one as `compose.yaml.replaced` and logs that it replaced it, also when the owner never changed it. Say so in the changelog.
+5. Set `release`, `image`, `source_commit`, and `checked_on` in `release.json`. The new release must sort after the release that the previous plugin version bundled. **Upgrade Fluxer** only moves forward, and Fluxer restores only backups from the same or an earlier release.
+6. Run the checks in [CONTRIBUTING.md](CONTRIBUTING.md). Then test on a separate Unraid system: a new setup, **Upgrade Fluxer** from the previous bundled release, a backup and a restore, and the move from a classic install. Record the results in the [test record](docs/manual-deployment.md#checks).
+7. Add the release under `## Unreleased` in [CHANGELOG.md](CHANGELOG.md), with the steps that the owner must take.
+
+The move always starts from the classic release `2026.1124.80040`, set as `move_classic_release` in `unraid-plugin/scripts/move.sh`. A new single container release does not change that. The move copies the classic settings that the new release still reads, so check its result with a classic test install.
+
+### Bump the cloudflared image
+
+The single container and the classic layout pin cloudflared separately:
+
+- For the single container, set `cloudflared` in `release.json`. Get the index digest with `docker buildx imagetools inspect cloudflare/cloudflared:2026.10.3`, using the new tag.
+- For classic installs, change `compose.ingress.yml` as in [Update the proxy images](#update-the-proxy-images).
+
+New setups and moves use the new cloudflared image at once. An existing single container gets it only with **Upgrade Fluxer**, and Settings offers that only for a newer Fluxer release. Bump cloudflared together with a Fluxer release when existing installs need it.
+
 ## Prepare a Fluxer upgrade
+
+This section covers the classic layout. Upstream publishes no more classic releases, so it applies only to repairs of the classic bundle.
 
 1. Get the target Compose archive from Fluxer. Check its SHA256 against the release asset metadata.
 2. Update the upstream deployment files and `UPSTREAM.json`. Keep the local overrides separate.
@@ -64,6 +121,8 @@ GitHub excludes prereleases from this URL. Beta releases therefore use the regul
 - [ ] A separate Unraid 7 test system passes installation, plugin update, start, stop, Docker restart, and plugin removal checks.
 - [ ] The update preserves application keys, tokens, and data. Custom ingress files remain unchanged, and **Start Fluxer** names the bundled file to install instead.
 - [ ] A test on Unraid covers the guided upgrade, restore, backup retention, and the scheduled upgrade for the release, or the test record marks them as not tested.
+- [ ] A test on Unraid covers the single container setup, **Upgrade Fluxer**, backups, restore, and the move, or the test record marks them as not tested.
+- [ ] `release.json` names the bundled release, and its image digests are index digests.
 - [ ] The [test record](docs/manual-deployment.md#checks) records public HTTPS checks, authenticated chat, voice, video, and certificate renewal results, including any incomplete checks.
 
 Keep the beta label while tests remain incomplete. Record operator reports separately from checks that a maintainer completes.
@@ -74,7 +133,7 @@ The owner authorized submission of this beta. Complete the package checks before
 
 - Check `ca_profile.xml` and `templates/fluxer.xml` against the [repository XML rules](https://ca.unraid.net/submit/help/repository-xml).
 - Keep `<PluginURL>` pointed at the public manifest. Include working support and project links.
-- Keep the overview clear about Unraid 7, the Compose dependency, public web access, call ports, and the beta status.
+- Keep the overview clear about Unraid 7, the Compose dependency, the single container, the Cloudflare Tunnel, call ports, and the beta status.
 - Review the submission terms and the recorded test limits before submission.
 - Run **Validate**, then **Scan**, in the [submission portal](https://ca.unraid.net/submit).
 - Review the listing preview before the final submission.
@@ -85,8 +144,8 @@ The [naming policy](https://unraid.net/policies) requires the trademark attribut
 
 ## Support and maintenance
 
-Use [GitHub Issues](https://github.com/mvandenbulcke/fluxer-unraid/issues) for package support. Request versions, reproduction steps, service health, and short redacted log excerpts. Never request `.env`, token files, setup keys, full Compose output, or Docker inspect output.
+Use [GitHub Issues](https://github.com/mvandenbulcke/fluxer-unraid/issues) for package support. Request versions, the layout, reproduction steps, container health, and short redacted log excerpts. Never request `.env`, `fluxer.env`, `secrets.env`, token files, setup keys, full Compose output, or Docker inspect output.
 
-Installing a plugin package makes its bundled release available. Use **Upgrade Fluxer** to upgrade a supported source release. See the [manual deployment guide](docs/manual-deployment.md#storage-and-updates) for other deployments.
+Installing a plugin package makes its bundled releases available. Use **Upgrade Fluxer** to upgrade the single container or a supported classic source release. See the [manual deployment guide](docs/manual-deployment.md#storage-and-updates) for other classic deployments.
 
 Plugin removal keeps application data and containers. Stop Fluxer before removing its management plugin.
