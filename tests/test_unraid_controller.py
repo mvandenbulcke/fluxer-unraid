@@ -27,9 +27,9 @@ CONTROLLER = ROOT / "unraid-plugin/scripts/fluxerctl"
 SHARE_NOTE = ("Fluxer reads its data through the /mnt/user share file system, which slows the database. "
               "Make the appdata share an exclusive share on its pool.")
 DOCKER_UPDATE_NOTE = (
-    "Docker Auto Update restarts the Fluxer containers one by one in name order, so the database stops before "
-    "the services that use it. Set Ignore 3rd Party Containers to Yes in Settings > Auto Update Applications > "
-    "Docker Auto Update Settings.")
+    "Docker Auto Update stops and starts the Fluxer containers one by one in name order, so services start before "
+    "the database they need. In Settings > Auto Update Applications > Docker Auto Update Settings, set Ignore 3rd "
+    "Party Containers to Yes, or set Update All Docker Applications to No and leave the fluxer- containers off.")
 LEGACY_INGRESS = gzip.decompress(base64.b64decode(
     b"H4sIAAAAAAAC/7VWbW/jNgz+3l9hBPt4VpKmd8UMBEPWJkDQNB3aFBswDIZiMYkWWRIkOS833H8fZTu207SXorsh"
     b"gGNRFEmRDx/agtnwBGx0EQTOUFjwtX8NAp7SJUSVbNMj16R7nW8ZsI4aFwWZFGBtaJ3SGli+ZyHJDHf7WGlXGAqC"

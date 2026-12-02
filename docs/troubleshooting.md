@@ -155,7 +155,7 @@ The public checks include instance discovery, API health, app readiness, and a G
 
 ## Fluxer restarts every night
 
-When all Fluxer containers restart at the same time each night, check CA **Docker Auto Update**. The status box warns while it includes Fluxer. It stops the containers one by one in name order, so the database stops before the services that use it, and their logs show connection errors. See [Updates and removal](installation.md#updates-and-removal) for the setting.
+When all Fluxer containers restart at the same time each night, check CA **Docker Auto Update**. The status box warns while it includes Fluxer. It stops and starts the containers one by one in name order and ignores the order that Compose uses. Services start before the database and message queue they need, and their logs show connection errors. See [Updates and removal](installation.md#updates-and-removal) for the setting.
 
 ## Calls have no audio or video
 
@@ -324,9 +324,9 @@ The scheduled upgrade writes `Scheduled upgrade: Skipped` with the release and o
 
 | Message | What to do |
 | --- | --- |
-| Some Fluxer data is on array disks: *disks*. Keep the appdata share on a pool. Array disks are slower and can pause while they spin up. | Select **Stop Fluxer**. In **Shares > appdata**, set the mover action to move files from the array to the pool, then run the mover in **Main**. Select **Start Fluxer** when it finishes. |
+| Some Fluxer data is on array disks: *disks*. Keep the appdata share on a pool. Array disks are slower and can pause while they spin up. | Move the `appdata` files to the pool with the mover, as in steps 1 to 3 of [Use the pool directly](installation.md#use-the-pool-directly). Then select **Start Fluxer**. |
 | Fluxer reads its data through the /mnt/user share file system, which slows the database. Make the appdata share an exclusive share on its pool. | See [Use the pool directly](installation.md#use-the-pool-directly). |
-| Docker Auto Update restarts the Fluxer containers one by one in name order, so the database stops before the services that use it. Set Ignore 3rd Party Containers to Yes in Settings > Auto Update Applications > Docker Auto Update Settings. | Change the setting, or turn off updates for the `fluxer-` containers. See [Fluxer restarts every night](#fluxer-restarts-every-night). |
+| Docker Auto Update stops and starts the Fluxer containers one by one in name order, so services start before the database they need. In Settings > Auto Update Applications > Docker Auto Update Settings, set Ignore 3rd Party Containers to Yes, or set Update All Docker Applications to No and leave the fluxer- containers off. | Change one of the two settings. Older versions of the updater have only the second one. See [Fluxer restarts every night](#fluxer-restarts-every-night). |
 
 ### Certificate
 

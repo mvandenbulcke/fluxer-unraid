@@ -22,7 +22,7 @@ These changes are not yet tested on Unraid.
 - Refresh the status every 10 seconds for up to 5 minutes after a start, while services still start.
 - Give each container 60 seconds to stop. Wait up to 600 seconds for health checks after an upgrade or restore.
 - Show the Docker status of each container, the data folder, array disk warnings, and the certificate end date.
-- Warn in the status box when CA Docker Auto Update includes the Fluxer containers. It restarts them in name order, so the database stops before the services that use it.
+- Warn in the status box when CA Docker Auto Update includes the Fluxer containers. It stops and starts them one by one in name order, so services start before the database they need.
 - Explain how an exclusive `appdata` share keeps the database off the `/mnt/user` share file system, which slows chat.
 - Check the certificate daily at 04:30 and send an Unraid alert when it expires within 20 days.
 - Check free space before the upgrade backup and the restore copy, before Fluxer stops.

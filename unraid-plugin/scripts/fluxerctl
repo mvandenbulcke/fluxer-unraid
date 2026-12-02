@@ -225,8 +225,9 @@ data_location_status() {
   return 0
 }
 # CA Auto Update Applications can update Docker containers on a schedule. It has no template for the
-# Fluxer containers, so it stops and starts each one in name order: the database stops before the
-# services that use it. Its setting to ignore containers that Unraid did not create skips Fluxer.
+# Fluxer containers, so it stops and starts each one in name order with docker start, which ignores
+# depends_on: services start before the database they need. Its setting to ignore containers that
+# Unraid did not create skips Fluxer. Versions before April 2026 lack it, so the message names both fixes.
 ca_update_dir=${FLUXER_CA_UPDATE_DIR:-/boot/config/plugins/ca.update.applications}
 docker_auto_update_status() {
   local settings="$ca_update_dir/DockerUpdateSettings.json"
@@ -235,7 +236,7 @@ docker_auto_update_status() {
     (.global.dockerUpdateAll == "yes" or
       any((.containers // {})[]?; (.name? // "") | type == "string" and startswith("fluxer-")))' \
     "$settings" >/dev/null 2>&1 || return 0
-  printf '%s\n' 'Docker Auto Update restarts the Fluxer containers one by one in name order, so the database stops before the services that use it. Set Ignore 3rd Party Containers to Yes in Settings > Auto Update Applications > Docker Auto Update Settings.'
+  printf '%s\n' 'Docker Auto Update stops and starts the Fluxer containers one by one in name order, so services start before the database they need. In Settings > Auto Update Applications > Docker Auto Update Settings, set Ignore 3rd Party Containers to Yes, or set Update All Docker Applications to No and leave the fluxer- containers off.'
 }
 # Earlier plugin releases shipped the ingress files in this list. Start and the guided upgrade replace them.
 managed_ingress_list="$plugin_dir/managed-ingress.txt"
