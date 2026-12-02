@@ -24,6 +24,12 @@ from fixtures import ROOT, install_missing_tools  # noqa: E402
 
 
 CONTROLLER = ROOT / "unraid-plugin/scripts/fluxerctl"
+SHARE_NOTE = ("Fluxer reads its data through the /mnt/user share file system, which slows the database. "
+              "Make the appdata share an exclusive share on its pool.")
+DOCKER_UPDATE_NOTE = (
+    "Docker Auto Update restarts the Fluxer containers one by one in name order, so the database stops before "
+    "the services that use it. Set Ignore 3rd Party Containers to Yes in Settings > Auto Update Applications > "
+    "Docker Auto Update Settings.")
 LEGACY_INGRESS = gzip.decompress(base64.b64decode(
     b"H4sIAAAAAAAC/7VWbW/jNgz+3l9hBPt4VpKmd8UMBEPWJkDQNB3aFBswDIZiMYkWWRIkOS833H8fZTu207SXorsh"
     b"gGNRFEmRDx/agtnwBGx0EQTOUFjwtX8NAp7SJUSVbNMj16R7nW8ZsI4aFwWZFGBtaJ3SGli+ZyHJDHf7WGlXGAqC"
@@ -106,6 +112,7 @@ esac
             FLUXER_PROJECT_DIR=str(self.project),
             FLUXER_LOCK_FILE=str(self.base / "fluxer.lock"),
             FLUXER_STATE_DIR=str(self.base / "state"),
+            FLUXER_CA_UPDATE_DIR=str(self.base / "ca.update.applications"),
             FAKE_DOCKER_LOG=str(self.base / "docker.log"),
         )
 
@@ -974,15 +981,14 @@ while True:
             f"Data folder: {root}/user/appdata/fluxer/data (on cache, disk1)",
             "Some Fluxer data is on array disks: disk1. Keep the appdata share on a pool. "
             "Array disks are slower and can pause while they spin up.",
-            "Fluxer reads its data through the /mnt/user share file system. An exclusive appdata share on a pool is faster.",
+            SHARE_NOTE,
         ])
 
         shutil.rmtree(root / "disk1")
         lines = self.status_lines()
         self.assertEqual(lines[1], f"Data folder: {root}/user/appdata/fluxer/data (on cache)")
         self.assertFalse(any("array disks" in line for line in lines))
-        self.assertIn("Fluxer reads its data through the /mnt/user share file system. "
-                      "An exclusive appdata share on a pool is faster.", lines)
+        self.assertIn(SHARE_NOTE, lines)
 
     def test_status_accepts_an_exclusive_pool_share_without_warnings(self):
         self.prepare()
@@ -999,6 +1005,47 @@ while True:
             env.write(f"FLUXER_DATA_DIR='{root}/disk2/fluxer'\n")
         self.assertIn("Some Fluxer data is on array disks: disk2. Keep the appdata share on a pool. "
                       "Array disks are slower and can pause while they spin up.", self.status_lines())
+
+    def write_docker_update_settings(self, settings, scheduled=True):
+        folder = Path(self.env["FLUXER_CA_UPDATE_DIR"])
+        folder.mkdir(exist_ok=True)
+        (folder / "DockerUpdateSettings.json").write_text(
+            settings if isinstance(settings, str) else json.dumps(settings))
+        cron = folder / "docker_update.cron"
+        if scheduled:
+            cron.write_text("0 0 * * * /usr/local/emhttp/plugins/ca.update.applications/scripts/updateDocker.php\n")
+        elif cron.exists():
+            cron.unlink()
+
+    def test_status_warns_when_docker_auto_update_restarts_fluxer(self):
+        self.prepare()
+        self.assertNotIn(DOCKER_UPDATE_NOTE, self.status_lines())
+
+        self.write_docker_update_settings({"global": {"dockerUpdateAll": "yes", "dockerIgnoreThirdParty": "no"}})
+        self.assertIn(DOCKER_UPDATE_NOTE, self.status_lines())
+        # Older versions of the updater have no setting to skip containers that Unraid did not create.
+        self.write_docker_update_settings({"global": {"dockerUpdateAll": "yes"}})
+        self.assertIn(DOCKER_UPDATE_NOTE, self.status_lines())
+        selected = {"global": {"dockerUpdateAll": "no", "dockerIgnoreThirdParty": "no"},
+                    "containers": {"fluxer-api-1": {"name": "fluxer-api-1", "update": True}}}
+        self.write_docker_update_settings(selected)
+        self.assertIn(DOCKER_UPDATE_NOTE, self.status_lines())
+
+        for settings in (
+            {"global": {"dockerUpdateAll": "yes", "dockerIgnoreThirdParty": "yes"}},
+            {"global": {"dockerUpdateAll": "no", "dockerIgnoreThirdParty": "no"},
+             "containers": {"plex": {"name": "plex", "update": True}}},
+            {"global": {"dockerUpdateAll": "no"}, "containers": []},
+            "[]",
+            "not json",
+        ):
+            with self.subTest(settings=settings):
+                self.write_docker_update_settings(settings)
+                self.assertNotIn(DOCKER_UPDATE_NOTE, self.status_lines())
+
+        # Without its schedule, the updater runs only when someone starts it.
+        self.write_docker_update_settings({"global": {"dockerUpdateAll": "yes"}}, scheduled=False)
+        self.assertNotIn(DOCKER_UPDATE_NOTE, self.status_lines())
 
     def test_setup_compose_file_list_matches_the_guided_upgrade(self):
         # Upgrade, restore and retention accept only the list in upgrade.sh. setup.sh must write the same list.

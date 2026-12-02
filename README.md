@@ -23,7 +23,7 @@ The beta was submitted to Community Applications on November 3, 2026. This repos
 
 Use Unraid 7, Docker Engine 25 or newer, and Docker Compose 2.24.4 or newer. Allow at least 2 CPU cores, 4 GB of memory, and 20 GB of disk space. Uploads and local backups need more space. See [Fluxer's host requirements](https://fluxer.com/selfhost).
 
-You need a Cloudflare-managed hostname and a public WAN address for direct calls. The [installation guide](docs/installation.md) covers appdata on an SSD or NVMe pool. The [manual guide](docs/manual-deployment.md#vpn-routing-and-certificates) covers outbound VPN routing.
+You need a Cloudflare-managed hostname and a public WAN address for direct calls. The [installation guide](docs/installation.md) covers appdata on an SSD or NVMe pool, and an [exclusive appdata share](docs/installation.md#use-the-pool-directly) that keeps the database off the `/mnt/user` share file system. The [manual guide](docs/manual-deployment.md#vpn-routing-and-certificates) covers outbound VPN routing.
 
 ## Test status
 
