@@ -289,7 +289,7 @@ Settings has no field to move the data folder later. To move it, select **Stop F
 
 Put your own Compose changes in `compose.override.yaml` next to `compose.yaml` in `/mnt/user/appdata/fluxer-container`. Docker Compose merges that file by itself. The status box then says "A local compose.override.yaml changes the containers." The override must not change where the data folder is mounted. Start refuses an override that mounts another folder at `/var/lib/fluxer`. [Compose merge rules](https://docs.docker.com/reference/compose-file/merge/)
 
-Do not edit `compose.yaml`. **Start Fluxer** and upgrades replace it with the bundled copy. They keep a changed file as `compose.yaml.replaced` and write a line about it to the log. The plugin also manages `.env`. Change only `FLUXER_NAS_IP` and `FLUXER_DATA_FOLDER` there.
+Do not edit `compose.yaml`. When a plugin update brings a new `compose.yaml`, **Start Fluxer** and upgrades install it and write a line about it to the log. The plugin keeps the SHA256 of the file that it wrote in `.unraid/compose.yaml.sha256`. If you changed the file, they keep your copy as `compose.yaml.replaced`. The plugin also manages `.env`. Change only `FLUXER_NAS_IP` and `FLUXER_DATA_FOLDER` there.
 
 Put Fluxer settings in `fluxer.env`, as in [Change settings after setup](#change-settings-after-setup).
 

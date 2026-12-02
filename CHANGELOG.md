@@ -20,7 +20,7 @@ New installs now run Fluxer in its official single container. Classic installs, 
 - The data folder must be on a pool or an array disk with XFS, Btrfs, ZFS, or ext4. Setup refuses `/mnt/user`, `/mnt/user0`, Unassigned Devices, remote shares, symbolic links, and a share whose mover moves the files off the device. It suggests `appdata/fluxer-data` on each mounted pool, and gives the folder to the Fluxer user with mode 700.
 - Start refuses an empty data folder after Fluxer was healthy once, because a pool that is not mounted can look empty. A restore from the copy folder still works then. After a lost pool, it also creates the missing data folder for the Fluxer user.
 - **Show setup token** reads the token from the running container.
-- `compose.override.yaml` and `fluxer.env` are yours to change. The plugin replaces a changed `compose.yaml` with the bundled one and keeps your copy as `compose.yaml.replaced`.
+- `compose.override.yaml` and `fluxer.env` are yours to change. When a plugin update changes `compose.yaml`, Start and upgrades install the new file with one log line. They keep your copy as `compose.yaml.replaced` only when you changed the file. The plugin knows its own file by the SHA256 in `.unraid/compose.yaml.sha256`.
 
 **Upgrades and backups for the single container**
 

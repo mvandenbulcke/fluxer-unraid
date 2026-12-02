@@ -1,5 +1,6 @@
 import datetime
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -553,6 +554,45 @@ class CheckStartStopTests(ContainerTestCase):
         self.assertTrue((self.container / "compose.yaml.replaced").read_text().endswith("# local edit\n"))
         result = self.success("start")
         self.assertNotIn("Replaced compose.yaml", result.stdout)
+
+    def update_bundled_compose(self, change):
+        """Change the bundled compose.yaml, as a plugin update does."""
+        bundled = self.plugin / "container/compose.yaml"
+        bundled.write_text(bundled.read_text() + change)
+        return bundled
+
+    def test_start_quietly_updates_a_compose_file_that_the_plugin_wrote(self):
+        self.setup_instance()
+        compose = self.container / "compose.yaml"
+        record = self.container / ".unraid/compose.yaml.sha256"
+        self.assertEqual(record.read_text(), hashlib.sha256(compose.read_bytes()).hexdigest() + "\n")
+        self.assertEqual(mode(record), 0o600)
+        self.success("start")
+        bundled = self.update_bundled_compose("# a change in the plugin update\n")
+        result = self.success("start")
+        self.assertEqual(compose.read_bytes(), bundled.read_bytes())
+        self.assertFalse((self.container / "compose.yaml.replaced").exists())
+        self.assertNotIn("Replaced compose.yaml", result.stdout)
+        self.assertEqual(len(re.findall(rf"^{DATED} Start: Updated compose.yaml to the bundled copy of this plugin "
+                                        r"version.\n", result.stdout, re.MULTILINE)), 1)
+        self.assertEqual(record.read_text(), hashlib.sha256(bundled.read_bytes()).hexdigest() + "\n")
+        self.assertNotIn("Updated compose.yaml", self.success("start").stdout)
+        # A file that the owner changed stays as compose.yaml.replaced.
+        compose.write_text(compose.read_text() + "# local edit\n")
+        bundled = self.update_bundled_compose("# another plugin update\n")
+        result = self.success("start")
+        self.assertIn("Replaced compose.yaml with the bundled copy. The old file is now compose.yaml.replaced.", result.stdout)
+        self.assertNotIn("Updated compose.yaml", result.stdout)
+        self.assertTrue((self.container / "compose.yaml.replaced").read_text().endswith("# local edit\n"))
+        self.assertEqual(compose.read_bytes(), bundled.read_bytes())
+        (self.container / "compose.yaml.replaced").unlink()
+        # An install from before the record keeps the file of an earlier plugin as compose.yaml.replaced.
+        record.unlink()
+        bundled = self.update_bundled_compose("# a third plugin update\n")
+        result = self.success("start")
+        self.assertIn("Replaced compose.yaml with the bundled copy.", result.stdout)
+        self.assertTrue((self.container / "compose.yaml.replaced").exists())
+        self.assertEqual(record.read_text(), hashlib.sha256(bundled.read_bytes()).hexdigest() + "\n")
 
     def test_new_tunnel_token_recreates_only_an_existing_cloudflared(self):
         self.setup_instance()

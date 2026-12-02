@@ -19,6 +19,8 @@ container_operation_file="$container_state_dir/operation.json"
 container_autostart_file="$container_state_dir/autostart"
 container_initialized_file="$container_state_dir/initialized"
 container_backups_file="$container_state_dir/backups.json"
+# The SHA256 of the bundled compose.yaml that the plugin wrote last. A file with it has no changes of the owner.
+container_compose_record="$container_state_dir/compose.yaml.sha256"
 container_token_file="$container_dir/secrets/cloudflare-tunnel-token"
 container_project=fluxer-container
 container_stop_timeout=130
@@ -159,7 +161,7 @@ container_read_json() {
   printf '{}'
 }
 
-# Writes JSON to a file in the private state folder with a temporary file and a rename.
+# Writes JSON, or another line of text, to a file in the private state folder with a temporary file and a rename.
 container_write_json() {
   local file=$1 json=$2 temporary
   container_state_ready || return 1
@@ -789,21 +791,63 @@ container_setup() {
 # ---------------------------------------------------------------------------------------------
 # compose.yaml, checks, Start and Stop
 
-# Copies the bundled compose.yaml into the entered Fluxer folder. Keeps a changed copy.
+# Prints the SHA256 of a file.
+container_sha256() {
+  local digest
+  digest=$(sha256sum < "$1" 2>/dev/null) || return 1
+  digest=${digest%% *}
+  [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf '%s' "$digest"
+}
+
+# Prints the SHA256 of the compose.yaml that the plugin wrote last. Fails without a record, as on installs
+# from before the plugin kept one.
+container_compose_recorded() {
+  local digest=''
+  [[ -f "$container_compose_record" && ! -L "$container_compose_record" && -O "$container_compose_record" ]] || return 1
+  IFS= read -r digest < "$container_compose_record" || [[ -n "$digest" ]] || return 1
+  [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf '%s' "$digest"
+}
+
+# Records the SHA256 of the compose.yaml that the plugin wrote. Without the record, the next plugin update
+# keeps the file as compose.yaml.replaced, so a failure here changes no file of the owner.
+container_record_compose() {
+  local recorded
+  recorded=$(container_compose_recorded) || recorded=''
+  [[ "$recorded" != "$1" ]] || return 0
+  container_write_json "$container_compose_record" "$1" || true
+  return 0
+}
+
+# Copies the bundled compose.yaml into the entered Fluxer folder and records its SHA256. Replaces a file
+# that the plugin wrote with one log line. Keeps a file that the owner changed as compose.yaml.replaced.
 container_install_compose() {
-  local bundled="$container_bundle/compose.yaml" temporary
+  local bundled="$container_bundle/compose.yaml" temporary digest current recorded updated=false
   [[ -f "$bundled" && ! -L "$bundled" ]] || fail 'The bundled compose.yaml is missing. Reinstall the Fluxer plugin.'
-  if [[ -f compose.yaml && ! -L compose.yaml ]] && cmp -s -- "$bundled" compose.yaml; then return 0; fi
+  digest=$(container_sha256 "$bundled") || fail 'Cannot check the bundled compose.yaml.'
+  if [[ -f compose.yaml && ! -L compose.yaml ]] && cmp -s -- "$bundled" compose.yaml; then
+    container_record_compose "$digest"
+    return 0
+  fi
   if [[ -e compose.yaml || -L compose.yaml ]]; then
     [[ -f compose.yaml && ! -L compose.yaml ]] || fail 'compose.yaml in the Fluxer folder must be a file.'
-    mv -f -- compose.yaml compose.yaml.replaced || fail 'Cannot keep the changed compose.yaml.'
-    container_log "$container_log_label" 'Replaced compose.yaml with the bundled copy. The old file is now compose.yaml.replaced. Put your own changes in compose.override.yaml.'
+    current=$(container_sha256 compose.yaml) || fail 'Cannot check compose.yaml in the Fluxer folder.'
+    recorded=$(container_compose_recorded) || recorded=''
+    if [[ "$current" == "$recorded" ]]; then
+      updated=true
+    else
+      mv -f -- compose.yaml compose.yaml.replaced || fail 'Cannot keep the changed compose.yaml.'
+      container_log "$container_log_label" 'Replaced compose.yaml with the bundled copy. The old file is now compose.yaml.replaced. Put your own changes in compose.override.yaml.'
+    fi
   fi
   temporary=$(mktemp ./.compose.yaml.XXXXXX) || fail 'Cannot create the temporary compose.yaml.'
   if ! cat -- "$bundled" > "$temporary" || ! chmod 600 -- "$temporary" || ! mv -f -- "$temporary" compose.yaml; then
     rm -f -- "$temporary"
     fail 'Cannot install the bundled compose.yaml.'
   fi
+  container_record_compose "$digest"
+  if [[ "$updated" == true ]]; then container_log "$container_log_label" 'Updated compose.yaml to the bundled copy of this plugin version.'; fi
   return 0
 }
 
