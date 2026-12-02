@@ -607,6 +607,83 @@ class FinishTests(MoveTestCase):
         self.assertEqual(len(self.notifications()), 1)
 
 
+class DockerStopTests(MoveTestCase):
+    """The stopping_docker hook also stops the old containers of a classic install, and both projects during a move."""
+
+    def test_stops_the_old_containers_and_keeps_their_automatic_start(self):
+        self.clear_docker_log()
+        result = self.success("docker_stopping")
+        self.assertRegex(result.stdout, rf"\n{DATED} Docker stop: Stopped the old Fluxer containers before Unraid "
+                                        r"stopped Docker, in \d+ seconds?\.\n\Z")
+        self.assert_no_values(result.stdout)
+        # Traefik and cloudflared stop first, with 5 seconds. Without var.ini, the whole stop gets 50 seconds.
+        tunnel = self.events("docker_stop")
+        self.assertEqual([(sorted(event["containers"]), event["time"]) for event in tunnel],
+                         [(["fluxer-cloudflared-1", "fluxer-traefik-1"], "5")])
+        kinds = [event["kind"] for event in self.events() if event["kind"] in ("docker_stop", "classic_stop")]
+        self.assertEqual(kinds, ["docker_stop", "classic_stop"], "The tunnel stops before Compose stops Fluxer")
+        stops = self.events("classic_stop")
+        self.assertEqual(len(stops), 1)
+        self.assertEqual((stops[0]["services"], stops[0]["args"][0]), ([], "--timeout"))
+        self.assertTrue(45 <= int(stops[0]["args"][1]) <= 50, stops[0]["args"])
+        self.assertEqual([where for where, args in self.located_calls() if args[:2] == ["compose", "stop"]],
+                         ["classic"])
+        states = {container["status"] for container in self.docker_state()["containers"].values()}
+        self.assertEqual(states, {"exited"})
+        self.assertTrue(self.classic_marker().exists(), "The old containers start again with Docker")
+
+    def test_stops_what_still_runs_when_compose_cannot(self):
+        self.scenario(classic_stop_fail=True)
+        self.clear_docker_log()
+        result = self.success("docker_stopping")
+        self.assertIn("Docker stop: Docker Compose could not stop the old Fluxer containers. Stopping them directly.\n",
+                      result.stdout)
+        self.assert_no_values(result.stdout)
+        stopped = self.events("docker_stop")
+        self.assertEqual(len(stopped), 2)
+        self.assertEqual(sorted(stopped[1]["containers"]), sorted(f"fluxer-{service}-1" for service in CLASSIC_SERVICES
+                                                                  if service not in ("traefik", "cloudflared")))
+        self.assertTrue(45 <= int(stopped[1]["time"]) <= 50, stopped[1]["time"])
+        self.assertEqual({container["status"] for container in self.docker_state()["containers"].values()}, {"exited"})
+
+    def test_turns_on_automatic_start_when_the_old_containers_ran_without_it(self):
+        # As after bash start.sh. Docker used to start them again after a reboot. Now automatic start does.
+        self.classic_marker().unlink()
+        result = self.success("docker_stopping")
+        self.assertIn("Docker stop: Turned on automatic start, because the old Fluxer containers ran.", result.stdout)
+        self.assertEqual(stat_mode(self.classic_marker()), 0o600)
+        self.assertEqual({container["status"] for container in self.docker_state()["containers"].values()}, {"exited"})
+
+    def test_both_projects_share_one_stop_time(self):
+        self.move()
+        self.update_docker(lambda state: [container.update(status="running")
+                                          for container in state["containers"].values()])
+        self.clear_docker_log()
+        # The single container uses up the stop time. The old containers get what is left, 1 second.
+        script = ('eval "first_$(declare -f docker_stop_project)"; '
+                  'docker_stop_project() { first_docker_stop_project "$@"; local status=$?; '
+                  'SECONDS=$((SECONDS + 1000)); return $status; }; docker_stop_fluxer')
+        result = self.run_function("eval", script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Docker stop: Stopping the old Fluxer containers within 1 second.\n", result.stdout)
+        self.assertEqual(self.events("classic_stop")[0]["args"][:2], ["--timeout", "1"])
+        # Automatic start starts the single container after the move, so the old containers get no marker.
+        self.assertFalse(self.classic_marker().exists())
+        self.assertNotIn("Turned on automatic start", result.stdout)
+
+    def test_stops_both_projects_after_the_move(self):
+        self.move()
+        # After the move the single container runs. Start the old containers too, as by hand.
+        self.update_docker(lambda state: [container.update(status="running")
+                                          for container in state["containers"].values()])
+        self.clear_docker_log()
+        result = self.success("docker_stopping")
+        self.assertIn("Docker stop: Stopped the Fluxer containers before Unraid stopped Docker", result.stdout)
+        self.assertIn("Docker stop: Stopped the old Fluxer containers before Unraid stopped Docker", result.stdout)
+        self.assertEqual({container["status"] for container in self.docker_state()["containers"].values()}, {"exited"})
+        self.assertTrue((self.container / ".unraid/autostart").exists())
+
+
 class UndoTests(MoveTestCase):
     def test_undo_after_the_move_starts_the_old_containers(self):
         self.move()

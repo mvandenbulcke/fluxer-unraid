@@ -9,6 +9,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 import unittest
 
@@ -16,7 +17,8 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from container_fixtures import (  # noqa: E402
     BUNDLE, BUNDLED, BUNDLED_CLOUDFLARED, BUNDLED_IMAGE, ContainerFixture, DOMAIN, NAS_IP, OLD_CLOUDFLARED,
-    OLD_IMAGE, OLD_RELEASE, OTHER_REQUEST_ID, REQUEST_ID, SETUP_TOKEN, SMTP_PASSWORD, TUNNEL_TOKEN,
+    OLD_IMAGE, OLD_RELEASE, OTHER_REQUEST_ID, REQUEST_ID, SETUP_TOKEN, SMTP_PASSWORD, TUNNEL_TOKEN, locked_state,
+    stat_mode,
 )
 
 
@@ -749,6 +751,333 @@ class CheckStartStopTests(ContainerTestCase):
         self.classic_project()
         self.assertEqual(self.success("setup_token").stdout, "classic-setup-token-value\n")
         self.assertEqual(self.docker_calls(), [])
+
+
+class DockerStopTests(ContainerTestCase):
+    """The stopping_docker hook. Unraid stops only its template containers, so the plugin stops Fluxer."""
+
+    def shutdown_timeout(self, value):
+        (self.base / "var.ini").write_text(f'shutdownTimeout="{value}"\nfsState="Started"\n')
+
+    def array_stop_began(self, seconds_ago):
+        (self.base / "array-stopping").write_text(f"{int(time.time()) - seconds_ago}\n")
+
+    def docker_stop_calls(self):
+        return [call for call in self.docker_calls() if call[:1] == ["stop"]]
+
+    def assert_time_left(self, value, budget):
+        # The time limit counts down from the budget while the hook runs.
+        self.assertTrue(value.isdigit() and budget - 5 <= int(value) <= budget, value)
+
+    def test_stops_the_tunnel_then_fluxer_and_keeps_automatic_start(self):
+        self.setup_instance(start=True)
+        self.shutdown_timeout(90)
+        self.clear_docker_log()
+        result = self.success("docker_stopping")
+        # The default shutdown time-out of 90 seconds leaves 50 for the whole stop. A second can pass meanwhile.
+        started = r"Docker stop: Stopping the Fluxer containers within (?:49|50) seconds\."
+        message = "Docker stop: Stopped the Fluxer containers before Unraid stopped Docker, in "
+        self.assertRegex(result.stdout, rf"^{DATED} {started}\n")
+        self.assertRegex(result.stdout, rf"\n{DATED} {message}\d+ seconds?\.\n\Z")
+        self.assertIn("[hidden]", result.stdout, "Compose output reaches the log without secret values")
+        # A reboot clears the log. A copy of the syslog can keep these lines.
+        self.assertRegex(self.syslog.read_text(),
+                         rf"^-t fluxer-unraid -- {started}\n-t fluxer-unraid -- {message}\d+ seconds?\.\n\Z")
+        # cloudflared waits up to 30 seconds for open connections, so it gets 5 seconds first.
+        tunnel = self.events("docker_stop")
+        self.assertEqual([(event["containers"], event["time"]) for event in tunnel], [(["fluxer-cloudflared"], "5")])
+        self.assertEqual(self.docker_stop_calls()[0][:2], ["stop", "-t"])
+        kinds = [event["kind"] for event in self.events() if event["kind"] in ("docker_stop", "stop")]
+        self.assertEqual(kinds, ["docker_stop", "stop"], "The tunnel stops before Compose stops Fluxer")
+        compose = self.compose_calls()
+        self.assertEqual([call[:2] for call in compose], [["stop", "--timeout"]])
+        self.assert_time_left(compose[0][2], 50)
+        stop = [json.loads(line) for line in self.docker_log.read_text().splitlines()
+                if json.loads(line).get("args", [])[:2] == ["compose", "stop"]]
+        self.assertEqual(stop[0]["cwd"], str(self.container))
+        for name in ("fluxer", "fluxer-cloudflared"):
+            self.assertEqual(self.container_state(name)["status"], "exited")
+        self.assertTrue((self.container / ".unraid/autostart").exists(), "Fluxer starts again with Docker")
+        self.clear_docker_log()
+        self.assertRegex(self.success("autostart").stdout, rf"^{DATED} Automatic start: Started.\n")
+        self.assertEqual(self.container_state()["status"], "running")
+
+    def test_the_stop_time_fits_in_the_unraid_shutdown_timeout(self):
+        # Unraid forces a shutdown after its time-out. The stop gets that time less 40 seconds for the rest of the
+        # array stop, between 15 and 140 seconds. 0 means no time-out.
+        for value, expected in (("90", "50"), ("300", "140"), ("180", "140"), ("170", "130"), ("120", "80"),
+                                ("60", "20"), ("40", "15"), ("1", "15"), ("0", "140"), ("", "50"), ("ninety", "50"),
+                                ("090", "50"), ("-5", "50"), ("1234567", "50")):
+            with self.subTest(value=value):
+                self.shutdown_timeout(value)
+                result = self.run_function("docker_stop_budget")
+                self.assertEqual((result.returncode, result.stdout), (0, expected), result.stderr)
+        (self.base / "var.ini").unlink()
+        self.assertEqual(self.run_function("docker_stop_budget").stdout, "50")
+
+    def test_the_stop_time_leaves_out_what_the_array_stop_used_before(self):
+        # Unraid stops VMs first, within the same time-out. event/stopping notes when the array stop began.
+        self.shutdown_timeout(90)
+        for seconds_ago, low, high in ((0, 49, 50), (20, 29, 30), (45, 15, 15), (89, 15, 15)):
+            with self.subTest(seconds_ago=seconds_ago):
+                self.array_stop_began(seconds_ago)
+                value = int(self.run_function("docker_stop_budget").stdout)
+                self.assertTrue(low <= value <= high, value)
+        # A time from an earlier array stop, from the future, or that Unraid could not have written does not count.
+        for began in (str(int(time.time()) - 600), str(int(time.time()) + 600), "soon", "", "1e9"):
+            with self.subTest(began=began):
+                (self.base / "array-stopping").write_text(began)
+                self.assertEqual(self.run_function("docker_stop_budget").stdout, "50")
+        self.shutdown_timeout(0)
+        self.array_stop_began(300)
+        self.assertEqual(self.run_function("docker_stop_budget").stdout, "140")
+
+    def test_other_array_stops_give_fluxer_its_full_stop_time(self):
+        # Only a reboot or a shutdown limits the array stop. Then rc.6 runs rc.local_shutdown, and the runlevel is
+        # 0 or 6. A stop from the Main page has no limit.
+        self.shutdown_timeout(90)
+        self.array_stop_began(60)
+        for runlevel, process, expected in (
+                ("3 6", "", "15"), ("3 0", "", "15"), ("N 3", "", "140"), ("", "", "140"),
+                ("N 3", "/bin/bash /etc/rc.d/rc.local_shutdown stop", "15"), ("N 3", "/bin/bash /etc/rc.d/rc.6", "15"),
+                ("N 3", "/bin/bash /etc/rc.d/rc.0", "15"), ("N 3", "/bin/bash /etc/rc.d/rc.docker stop", "140"),
+                ("N 3", "/bin/bash /etc/rc.d/rc.60", "140")):
+            with self.subTest(runlevel=runlevel, process=process):
+                self.env.update(FAKE_RUNLEVEL=runlevel, FAKE_PROCESS=process)
+                self.assertEqual(self.run_function("docker_stop_budget").stdout, expected)
+
+    def test_uses_the_time_of_the_array_stop_once(self):
+        self.setup_instance(start=True)
+        self.shutdown_timeout(90)
+        self.array_stop_began(20)
+        self.clear_docker_log()
+        self.success("docker_stopping")
+        self.assert_time_left(self.compose_calls()[0][2], 30)
+        self.assertFalse((self.base / "array-stopping").exists(), "The next array stop writes a new time")
+
+    def test_the_time_outs_count_down_to_the_end_of_the_stop(self):
+        # The container time-outs end with the stop, and each Docker command ends soon after its time-out, so the
+        # hook stays within Unraid's shutdown time-out.
+        result = self.run_function("eval", "docker_stop_deadline=$((SECONDS + 30)); docker_stop_left 5; echo; "
+                                           "docker_stop_left 130; echo; docker_stop_left 10")
+        lines = result.stdout.splitlines()
+        self.assertEqual((lines[0], lines[2]), ("5", "10"))
+        self.assertIn(lines[1], ("29", "30"))
+        result = self.run_function("eval", "docker_stop_deadline=$((SECONDS - 20)); docker_stop_left 130")
+        self.assertEqual(result.stdout, "1")
+        result = self.run_function("eval", "docker_stop_deadline=$((SECONDS - 3)); docker_stop_left 10 5")
+        self.assertIn(result.stdout, ("1", "2"))
+
+    def test_stops_fluxer_directly_when_compose_hangs(self):
+        self.setup_instance(start=True)
+        self.scenario(stop_hang=True)
+        self.clear_docker_log()
+        started = time.monotonic()
+        # The stop time has passed, as after slow VMs. Compose gets 1 second.
+        result = self.run_function("eval", f"docker_stop_deadline=$((SECONDS - 9)); move_redact_classic; "
+                                           f"docker_stop_project fluxer-container {self.container} "
+                                           f"'the Fluxer containers' '' cloudflared")
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Docker stop: Stopping the Fluxer containers within 1 second.\n", result.stdout)
+        self.assertIn("Docker stop: Docker Compose could not stop the Fluxer containers. Stopping them directly.\n",
+                      result.stdout)
+        self.assertIn("Docker stop: Stopped the Fluxer containers before Unraid stopped Docker", result.stdout)
+        events = self.events("docker_stop")
+        # The tunnel gets what is left, 1 second. Containers that Compose did not stop still get 10 seconds.
+        self.assertEqual([(event["containers"], event["time"]) for event in events],
+                         [(["fluxer-cloudflared"], "1"), (["fluxer"], "10")])
+        self.assertEqual(self.container_state()["status"], "exited")
+
+    def test_does_nothing_when_fluxer_is_not_running(self):
+        self.success("docker_stopping")
+        self.setup_instance()
+        self.clear_docker_log()
+        result = self.success("docker_stopping")
+        self.assertEqual(result.stdout + result.stderr, "")
+        self.assertEqual((self.compose_calls(), self.docker_stop_calls()), ([], []))
+        self.success("start")
+        self.success("stop")
+        self.clear_docker_log()
+        self.assertEqual(self.success("docker_stopping").stdout, "")
+        self.assertEqual(self.compose_calls(), [])
+        self.assertFalse(self.syslog.exists())
+
+    def test_keeps_fluxer_stopped_while_another_action_runs(self):
+        # The stop does not wait for the lock. A failed upgrade or restore can start Fluxer again in its cleanup,
+        # so the stop repeats until the action ends.
+        self.setup_instance(start=True)
+        self.clear_docker_log()
+        lock = self.hold_lock()
+
+        def wait_for(check, limit=30):
+            end = time.monotonic() + limit
+            while time.monotonic() < end and not check():
+                time.sleep(0.05)
+
+        def action():
+            # After the first pass has listed both projects, the action starts Fluxer again.
+            wait_for(lambda: sum(call[:1] == ["ps"] for call in self.docker_calls()) >= 3)
+            with locked_state(self.state_file) as state:
+                state["containers"]["fluxer"]["status"] = "running"
+            # It ends after the stop has stopped Fluxer a second time.
+            wait_for(lambda: len(self.compose_calls()) >= 2)
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+        worker = threading.Thread(target=action, daemon=True)
+        worker.start()
+        result = self.success("docker_stopping")
+        worker.join(5)
+        match = re.search(rf"\n{DATED} Docker stop: Another Fluxer action still runs\. Fluxer stays stopped until it "
+                          r"ends, for up to (\d+) seconds\.\n", result.stdout)
+        self.assertIsNotNone(match, result.stdout)
+        self.assert_time_left(match.group(1), 50)
+        self.assertGreaterEqual(result.stdout.count("Docker stop: Stopped the Fluxer containers"), 2)
+        self.assertEqual(self.container_state()["status"], "exited")
+        self.assertTrue((self.container / ".unraid/autostart").exists())
+
+    def test_the_stop_ends_with_the_stop_time_while_another_action_runs(self):
+        self.setup_instance(start=True)
+        self.hold_lock()
+        started = time.monotonic()
+        result = self.run_function("eval", "docker_stop_budget() { printf 3; }; docker_stop_fluxer")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertRegex(result.stdout, r"Fluxer stays stopped until it ends, for up to [123] seconds?\.\n")
+        self.assertEqual(self.container_state()["status"], "exited")
+
+    def test_stops_fluxer_again_after_the_other_action_ends(self):
+        # The cleanup of the other action can start Fluxer during the last repeat, just before it ends.
+        self.setup_instance(start=True)
+        # The lock is held for the marker check, the first check, and one repeat.
+        script = ('held=0; lock_held() { held=$((held + 1)); (( held <= 3 )); }; '
+                  'eval "first_$(declare -f docker_stop_projects)"; calls=0; '
+                  'docker_stop_projects() { calls=$((calls + 1)); first_docker_stop_projects "$@"; '
+                  'if (( calls == 2 )); then (cd -- "$container_dir" && docker compose up -d >/dev/null 2>&1) || true; fi; '
+                  'return 0; }; docker_stop_fluxer; echo "passes $calls"')
+        result = self.run_function("eval", script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("passes 3\n", result.stdout)
+        self.assertEqual(self.container_state()["status"], "exited")
+
+    def test_a_full_log_does_not_end_the_stop(self):
+        # Unraid keeps /var/log in a small memory disk, which can fill up.
+        self.setup_instance(start=True)
+        self.hold_lock()
+        result = self.run_function("eval", "exec 8>/dev/full; docker_stop_budget() { printf 4; }; docker_stop_fluxer; "
+                                           "echo finished")
+        self.assertEqual((result.returncode, result.stdout), (0, "finished\n"), result.stderr)
+        self.assertGreater(sum(call[:1] == ["ps"] for call in self.docker_calls()), 6, "The stop repeats")
+        self.assertEqual(self.container_state()["status"], "exited")
+
+    def test_turns_on_automatic_start_when_fluxer_ran_without_it(self):
+        # Docker used to start running containers again after a reboot. After this stop, only automatic start does.
+        self.setup_instance(start=True)
+        (self.container / ".unraid/autostart").unlink()
+        result = self.success("docker_stopping")
+        self.assertIn("Docker stop: Turned on automatic start, because the Fluxer containers ran. They start again "
+                      "when Docker starts.\n", result.stdout)
+        self.assertEqual(stat_mode(self.container / ".unraid/autostart"), 0o600)
+        self.assertEqual(self.container_state()["status"], "exited")
+        self.success("autostart")
+        self.assertEqual(self.container_state()["status"], "running")
+        # A stopped Fluxer stays off.
+        self.success("stop")
+        self.assertEqual(self.success("docker_stopping").stdout, "")
+        self.assertFalse((self.container / ".unraid/autostart").exists())
+
+    def test_leaves_automatic_start_to_another_action_that_runs(self):
+        # Stop Fluxer removes the marker first, then waits for the containers to stop. A reboot meanwhile must not
+        # turn automatic start on again.
+        self.setup_instance(start=True)
+        (self.container / ".unraid/autostart").unlink()
+        self.hold_lock()
+        result = self.run_function("eval", "docker_stop_budget() { printf 3; }; docker_stop_fluxer")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("Turned on automatic start", result.stdout)
+        self.assertFalse((self.container / ".unraid/autostart").exists())
+        self.assertEqual(self.container_state()["status"], "exited")
+        # A Start writes the marker only at its end. A Start that the stop cuts short counts as on.
+        state = self.base / "state"
+        state.mkdir(mode=0o700, exist_ok=True)
+        record = state / "action.json"
+        record.write_text(json.dumps({"action": "start", "state": "running", "message": "Fluxer is starting."}))
+        record.chmod(0o600)
+        self.set_container("fluxer", status="running")
+        result = self.run_function("eval", "docker_stop_budget() { printf 3; }; docker_stop_fluxer")
+        self.assertIn("Docker stop: Turned on automatic start, because the Fluxer containers ran.", result.stdout)
+        self.assertTrue((self.container / ".unraid/autostart").exists())
+
+    def test_a_one_off_container_does_not_turn_on_automatic_start(self):
+        # docker compose run makes one-off containers, such as for a restore of a stopped Fluxer.
+        self.setup_instance(start=True)
+        self.success("stop")
+        self.update_docker(lambda state: state["containers"].update({"fluxer-container-fluxer-run-1": {
+            **state["containers"]["fluxer"], "name": "fluxer-container-fluxer-run-1", "id": "a" * 64,
+            "status": "running", "oneoff": True}}))
+        result = self.success("docker_stopping")
+        self.assertIn("Docker stop: Stopped the Fluxer containers before Unraid stopped Docker", result.stdout)
+        self.assertNotIn("Turned on automatic start", result.stdout)
+        self.assertFalse((self.container / ".unraid/autostart").exists())
+        self.assertEqual(self.container_state("fluxer-container-fluxer-run-1")["status"], "exited")
+
+    def test_stops_the_containers_directly_when_compose_fails(self):
+        self.setup_instance(start=True)
+        self.scenario(stop_fail=True)
+        self.clear_docker_log()
+        result = self.success("docker_stopping")
+        self.assertIn("Docker stop: Docker Compose could not stop the Fluxer containers. Stopping them directly.\n",
+                      result.stdout)
+        self.assertIn("Docker stop: Stopped the Fluxer containers before Unraid stopped Docker", result.stdout)
+        events = self.events("docker_stop")
+        self.assertEqual([event["containers"] for event in events], [["fluxer-cloudflared"], ["fluxer"]])
+        self.assert_time_left(events[1]["time"], 50)
+        self.assertEqual([call[:2] for call in self.docker_stop_calls()], [["stop", "-t"], ["stop", "-t"]])
+        for name in ("fluxer", "fluxer-cloudflared"):
+            self.assertEqual(self.container_state(name)["status"], "exited")
+        self.assertTrue((self.container / ".unraid/autostart").exists())
+
+    def test_reports_containers_that_still_run(self):
+        self.setup_instance(start=True)
+        self.scenario(stop_fail=True, docker_stop_fail=True)
+        result = self.success("docker_stopping")
+        message = "Docker stop: The Fluxer containers still run. Docker stops them itself."
+        self.assertIn(message + "\n", result.stdout)
+        self.assertNotIn("Stopped the Fluxer containers", result.stdout)
+        self.assertIn(f"-t fluxer-unraid -- {message}\n", self.syslog.read_text())
+
+    def test_logs_when_docker_does_not_answer(self):
+        self.setup_instance(start=True)
+        self.scenario(ps_fail=True)
+        self.clear_docker_log()
+        result = self.success("docker_stopping")
+        self.assertIn("Docker stop: Docker did not list the containers. Docker stops the Fluxer containers itself.\n",
+                      result.stdout)
+        self.assertEqual((self.compose_calls(), self.docker_stop_calls()), ([], []))
+
+    def test_leaves_projects_of_other_folders_running(self):
+        # A Compose Manager stack or a copy in another folder can use the same project names.
+        self.setup_instance()
+        other = self.base / "elsewhere"
+        self.update_docker(lambda state: state["containers"].update({
+            name: {"id": letter * 64, "name": name, "project": project, "service": service, "working_dir": str(folder),
+                   "image": BUNDLED_IMAGE, "status": "running"}
+            for name, letter, project, service, folder in (
+                ("fluxer-other", "f", "fluxer-container", "fluxer", other),
+                ("tunnel-other", "d", "fluxer-container", "cloudflared", other),
+                ("fluxer-stack", "e", "fluxer", "fluxer", other / "stack"),
+                ("tunnel-stack", "c", "fluxer", "cloudflared", other / "stack"),
+            )
+        }))
+        self.clear_docker_log()
+        result = self.success("docker_stopping")
+        self.assertEqual(result.stdout, "")
+        self.assertEqual((self.compose_calls(), self.docker_stop_calls()), ([], []))
+        for name in ("fluxer-other", "tunnel-other", "fluxer-stack", "tunnel-stack"):
+            self.assertEqual(self.container_state(name)["status"], "running")
+
+    def test_takes_no_arguments(self):
+        self.failure("docker_stopping", "now", message="The Docker stop takes no arguments.")
 
 
 class StatusTests(ContainerTestCase):

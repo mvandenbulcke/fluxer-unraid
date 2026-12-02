@@ -22,6 +22,9 @@ Scenario keys (all optional):
   health                   {image: "healthy" | "starting" | "unhealthy" | "exited"} after a start (default healthy)
   health_after_restore     the health after docker exec fluxer fluxerd restore (default healthy)
   up_fail, stop_fail       compose up or stop exits 1
+  docker_stop_fail         docker stop exits 1 and leaves the containers running
+  ps_fail                  docker ps exits 1, as when Docker does not answer
+  stop_hang                compose stop hangs for a minute, as when Docker does not answer
   pull_fail                [image, ...] that docker pull cannot download. Compose up then starts nothing while one
                            of them is missing.
   stop_after_pull          the fluxer container exits after a docker pull, as when someone stops it meanwhile
@@ -68,6 +71,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 TESTS = Path(__file__).resolve().parent
 ROOT = TESTS.parent
@@ -106,6 +110,20 @@ case ":$FAKE_MOUNTS:" in
   *":$path:"*) exit 0 ;;
 esac
 exit 1
+'''
+
+# logger writes to the syslog. The tests record its arguments instead.
+LOGGER_SHIM = "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FAKE_SYSLOG\"\n"
+
+# runlevel prints the previous and the current runlevel. Unraid goes to 0 or 6 to shut down or reboot.
+RUNLEVEL_SHIM = "#!/bin/sh\nprintf '%s\\n' \"${FAKE_RUNLEVEL:-N 3}\"\n"
+
+# pgrep -f PATTERN, against the one command line in FAKE_PROCESS.
+PGREP_SHIM = '''#!/bin/sh
+[ "$1" = -f ] || exit 3
+[ -n "$FAKE_PROCESS" ] || exit 1
+printf '%s\\n' "$FAKE_PROCESS" | grep -Eq -- "$2" || exit 1
+echo 4242
 '''
 
 IP_SHIM = "#!/bin/sh\nprintf '2: br0 inet %s/24 brd 192.168.1.255 scope global br0\\n' \"${FAKE_NAS_IP:-192.168.1.10}\"\n"
@@ -270,6 +288,8 @@ class FakeDocker:
                 "com.docker.compose.project.working_dir": container.get("working_dir", ""),
                 "com.docker.compose.service": container.get("service", ""),
                 "com.docker.compose.project.config_files": container.get("config_files", ""),
+                # docker compose run makes one-off containers.
+                "com.docker.compose.oneoff": "True" if container.get("oneoff") else "False",
             })
         return labels
 
@@ -370,6 +390,9 @@ class FakeDocker:
             else:
                 return 93
             index += 1
+        if self.scenario.get("ps_fail"):
+            self.err("Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?")
+            return 1
         for container in self.containers():
             if not show_all and container["status"] != "running":
                 continue
@@ -381,6 +404,32 @@ class FakeDocker:
                 self.out(self.render(template, container))
             else:
                 self.out(f"{container['id'][:12]} {container['image']} {container['name']}")
+        return 0
+
+    def cmd_stop(self, args):
+        """docker stop --time N CONTAINER..., as the stopping_docker hook uses when Compose cannot stop a project."""
+        references, seconds, index = [], None, 0
+        while index < len(args):
+            if args[index] in ("--time", "-t", "--timeout"):
+                seconds = args[index + 1]
+                index += 2
+                continue
+            if args[index].startswith("-"):
+                return 93
+            references.append(args[index])
+            index += 1
+        self.event("docker_stop", containers=[self.find(reference)["name"] for reference in references
+                                              if self.find(reference)], time=seconds)
+        if self.scenario.get("docker_stop_fail"):
+            self.err("Error response from daemon: cannot stop container: tried to kill container, but did not receive an exit event")
+            return 1
+        for reference in references:
+            container = self.find(reference)
+            if container is None:
+                self.err(f"Error response from daemon: No such container: {reference}")
+                return 1
+            container.update(status="exited", exit_code=0)
+            self.out(reference)
         return 0
 
     def cmd_inspect(self, args):
@@ -830,6 +879,9 @@ class FakeDocker:
             self.event("up", services=wanted, force=force, files=files)
             return 0
         if command == "stop":
+            self.noise(project_dir)
+            if self.scenario.get("stop_hang"):
+                time.sleep(60)
             if self.scenario.get("stop_fail"):
                 self.err("Error response from daemon: cannot stop container")
                 return 1
@@ -1047,6 +1099,9 @@ class ContainerFixture:
         write_executable(self.fakebin / "docker", DOCKER_SHIM)
         write_executable(self.fakebin / "mountpoint", MOUNTPOINT_SHIM)
         write_executable(self.fakebin / "ip", IP_SHIM)
+        write_executable(self.fakebin / "logger", LOGGER_SHIM)
+        write_executable(self.fakebin / "runlevel", RUNLEVEL_SHIM)
+        write_executable(self.fakebin / "pgrep", PGREP_SHIM)
         notify = self.base / "notify"
         write_executable(notify, NOTIFY_SHIM)
         sys.path.insert(0, str(TESTS))
@@ -1057,6 +1112,7 @@ class ContainerFixture:
         self.state_file = self.base / "docker-state.json"
         self.docker_log = self.base / "docker.log"
         self.notify_log = self.base / "notify.log"
+        self.syslog = self.base / "syslog"
         self.env = {
             **os.environ,
             "PATH": str(self.fakebin) + os.pathsep + os.environ["PATH"],
@@ -1074,6 +1130,14 @@ class ContainerFixture:
             "FLUXER_WAIT_LIMIT": "3",
             "FLUXER_CA_UPDATE_DIR": str(self.base / "ca.update.applications"),
             "FLUXER_NOTIFY_SCRIPT": str(notify),
+            # Unraid's settings with the shutdown time-out. Tests that need it write the file.
+            "FLUXER_UNRAID_VAR_INI": str(self.base / "var.ini"),
+            # event/stopping writes the time when the array stop began here.
+            "FLUXER_ARRAY_STOPPING_FILE": str(self.base / "array-stopping"),
+            "FAKE_SYSLOG": str(self.syslog),
+            # Unraid reboots, so the shutdown time-out limits the stop before Docker stops. FAKE_PROCESS can hold
+            # the command line of a process for pgrep.
+            "FAKE_RUNLEVEL": "3 6",
             "FAKE_NOTIFY_LOG": str(self.notify_log),
             "FAKE_MOUNTS": ":".join(str(self.mnt / name) for name in ("nand", "zfs-capacity", "disk1", "disk2")),
             "FAKE_DOCKER_STATE": str(self.state_file),

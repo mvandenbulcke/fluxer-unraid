@@ -466,6 +466,211 @@ classic_stop() {
   action_message='Fluxer stopped. Its data and settings remain in appdata.'
   printf '%s\n' "$action_message"
 }
+# Unraid runs event/stopping_docker before it stops Docker, and waits for it. Unraid itself stops only the
+# containers that it made from templates. It then gives Docker 30 seconds before it kills it, and a container
+# that still stops then runs on without Docker. So the hook stops Fluxer first. It does not wait for the lock,
+# because an upgrade or a restore can hold the lock for a long time and Docker stops anyway. After this stop,
+# Docker no longer starts the containers again by itself. Automatic start does, so the hook keeps its markers.
+docker_stop_label='Docker stop'
+# Unraid keeps its settings here, among them the shutdown time-out of Settings > Disk Settings.
+docker_stop_unraid_settings=${FLUXER_UNRAID_VAR_INI:-/var/local/emhttp/var.ini}
+# event/stopping writes the time when the array stop began here.
+docker_stop_began_file=${FLUXER_ARRAY_STOPPING_FILE:-/var/run/fluxer-unraid-stopping}
+# Seconds that the array stop needs after this stop: the end of the last Docker command, Unraid's stop of its
+# template containers (10 seconds by default), the stop of Docker, and the disk unmounts.
+docker_stop_reserve=40
+# The fewest and the most seconds that the whole stop gets. The tunnel gets up to 5 of them, Fluxer up to 130.
+docker_stop_least=15
+docker_stop_most=140
+docker_stop_tunnel=5
+# Seconds that docker stop gives containers that Docker Compose did not stop, even after the end of the stop.
+docker_stop_floor=10
+# Seconds after a container time-out for Docker to report that the container has stopped.
+docker_stop_grace=5
+# The end of the stop, as a value of $SECONDS. docker_stop_fluxer sets it.
+docker_stop_deadline=0
+
+# Succeeds while Unraid reboots or shuts down. Then rc.6 runs rc.local_shutdown, which gives the array stop the
+# shutdown time-out. Other array stops, such as one from the Main page, have no time limit.
+docker_stop_shutdown() {
+  local level
+  if pgrep -f '/etc/rc\.d/rc\.(0|6|local_shutdown)( |$)' >/dev/null 2>&1; then return 0; fi
+  level=$(runlevel 2>/dev/null) || level=''
+  if [[ "$level" =~ [[:space:]][06]$ ]]; then return 0; fi
+  return 1
+}
+# Prints how many seconds the stop of Fluxer gets. At a reboot or a shutdown, Unraid forces the shutdown when the
+# whole array stop takes longer than its shutdown time-out, 90 seconds by default, or 0 for no limit. A forced
+# shutdown can leave the array unclean, which is worse than a short stop. So the stop gets the time that is left
+# after the steps before it, such as the stop of VMs, less the reserve.
+docker_stop_budget() {
+  local limit began elapsed=0 now
+  limit=$(env_value shutdownTimeout "$docker_stop_unraid_settings" 2>/dev/null) || limit=90
+  [[ "$limit" =~ ^[0-9]{1,6}$ ]] || limit=90
+  limit=$(( 10#$limit ))
+  if (( limit == 0 )) || ! docker_stop_shutdown; then
+    printf '%s' "$docker_stop_most"
+    return 0
+  fi
+  began=$(cat -- "$docker_stop_began_file" 2>/dev/null) || began=''
+  if [[ "$began" =~ ^[0-9]{1,12}$ ]]; then
+    now=$(date +%s)
+    elapsed=$(( now - 10#$began ))
+    # A time from an earlier array stop, or from the future, does not count.
+    (( elapsed >= 0 && elapsed <= limit )) || elapsed=0
+  fi
+  limit=$(( limit - elapsed - docker_stop_reserve ))
+  (( limit >= docker_stop_least )) || limit=$docker_stop_least
+  (( limit <= docker_stop_most )) || limit=$docker_stop_most
+  printf '%s' "$limit"
+  return 0
+}
+# Prints the seconds left until the end of the stop, plus EXTRA seconds, between 1 and LIMIT.
+# Usage: docker_stop_left LIMIT [EXTRA]
+docker_stop_left() {
+  local left=$(( docker_stop_deadline + ${2:-0} - SECONDS ))
+  (( left >= 1 )) || left=1
+  (( left <= $1 )) || left=$1
+  printf '%s' "$left"
+  return 0
+}
+# Writes a dated line to the log, and to the syslog. A reboot clears the log, but a syslog server or a copy of the
+# syslog on the flash drive can keep the line.
+docker_stop_log() {
+  # A full log must not end the stop.
+  container_log "$docker_stop_label" "$1" || true
+  if command -v logger >/dev/null; then logger -t fluxer-unraid -- "$docker_stop_label: $1" 2>/dev/null || true; fi
+  return 0
+}
+# Prints ID|SERVICE|ONEOFF for each running container of a Compose project whose folder is FOLDER. ONEOFF is True
+# for a container of docker compose run. Other folders can use the same project name, such as a Compose Manager
+# stack called fluxer. Fails when Docker does not answer. Docker can hang, for example while it restores
+# containers, so each Docker command has a time limit. Usage: docker_stop_running PROJECT FOLDER
+docker_stop_running() {
+  local rows id service oneoff owner real limit
+  real=$(cd -- "$2" 2>/dev/null && pwd -P) || real=$2
+  limit=$(docker_stop_left 10 "$docker_stop_grace")
+  (( limit >= 3 )) || limit=3
+  rows=$(timeout --kill-after=2 "$limit" docker ps --filter "label=com.docker.compose.project=$1" --format \
+    '{{.ID}}|{{.Label "com.docker.compose.service"}}|{{.Label "com.docker.compose.oneoff"}}|{{.Label "com.docker.compose.project.working_dir"}}') ||
+    return 1
+  while IFS='|' read -r id service oneoff owner; do
+    if [[ -n "$id" && ( "$owner" == "$2" || "$owner" == "$real" ) ]]; then printf '%s|%s|%s\n' "$id" "$service" "$oneoff"; fi
+  done <<< "$rows"
+  return 0
+}
+# Stops the running containers of one project before the end of the stop, and logs the result. The tunnel
+# services stop first, with a short time-out: cloudflared waits up to 30 seconds for open connections, and Fluxer
+# does not need the tunnel to stop. Docker Compose then stops the rest in the reverse order of their dependencies.
+# When Compose cannot, docker stop stops what still runs. docker stop -t works with every Docker version. Newer
+# versions print a warning for --time. When the services of the project run without automatic start, MARKER turns
+# it on, because Docker started such containers again before this stop existed. Usage:
+# docker_stop_project PROJECT FOLDER NAME MARKER [TUNNEL_SERVICE...]
+docker_stop_project() {
+  local project=$1 folder=$2 name=$3 marker=$4 rows id service oneoff item seconds started=$SECONDS elapsed
+  local unit=seconds services=false
+  local -a tunnel=() remaining=()
+  shift 4
+  if ! rows=$(docker_stop_running "$project" "$folder"); then
+    docker_stop_log "Docker did not list the containers. Docker stops $name itself."
+    return 1
+  fi
+  [[ -n "$rows" ]] || return 0
+  seconds=$(docker_stop_left "$docker_stop_most")
+  if (( seconds == 1 )); then unit=second; fi
+  docker_stop_log "Stopping $name within $seconds $unit."
+  while IFS='|' read -r id service oneoff; do
+    if [[ "$oneoff" != True ]]; then services=true; fi
+    for item in "$@"; do
+      if [[ "$service" == "$item" ]]; then tunnel+=("$id"); fi
+    done
+  done <<< "$rows"
+  if [[ "$services" == true && -n "$marker" && ! -e "$marker" && ! -L "$marker" && -d "${marker%/*}" &&
+      ! -L "${marker%/*}" && -O "${marker%/*}" ]] && : > "$marker" && chmod 600 -- "$marker"; then
+    docker_stop_log "Turned on automatic start, because $name ran. They start again when Docker starts."
+  fi
+  if (( ${#tunnel[@]} > 0 )); then
+    seconds=$(docker_stop_left "$docker_stop_tunnel")
+    container_logged timeout --kill-after=2 $(( seconds + docker_stop_grace )) \
+      docker stop -t "$seconds" "${tunnel[@]}" || true
+  fi
+  seconds=$(docker_stop_left "$container_stop_timeout")
+  if [[ -d "$folder" ]] && ! (cd -- "$folder" && container_logged timeout --kill-after=2 \
+      $(( seconds + docker_stop_grace )) docker compose stop --timeout "$seconds"); then
+    docker_stop_log "Docker Compose could not stop $name. Stopping them directly."
+  fi
+  if ! rows=$(docker_stop_running "$project" "$folder"); then
+    docker_stop_log "Docker did not list the containers. Docker stops $name itself."
+    return 1
+  fi
+  if [[ -n "$rows" ]]; then
+    while IFS='|' read -r id service oneoff; do remaining+=("$id"); done <<< "$rows"
+    # Containers that Compose did not reach have not had their stop signal yet. They get some time even when
+    # the stop time has passed, such as a database behind a slow service. Compose does not stop one-off
+    # containers either.
+    seconds=$(docker_stop_left "$container_stop_timeout")
+    (( seconds >= docker_stop_floor )) || seconds=$docker_stop_floor
+    container_logged timeout --kill-after=2 $(( seconds + docker_stop_grace )) \
+      docker stop -t "$seconds" "${remaining[@]}" || true
+    if ! rows=$(docker_stop_running "$project" "$folder") || [[ -n "$rows" ]]; then
+      docker_stop_log "${name^} still run. Docker stops them itself."
+      return 1
+    fi
+  fi
+  elapsed=$(( SECONDS - started ))
+  unit=seconds
+  if (( elapsed == 1 )); then unit=second; fi
+  docker_stop_log "Stopped $name before Unraid stopped Docker, in $elapsed $unit."
+  return 0
+}
+# Stops the single container and the old containers, whichever run. Usage: docker_stop_projects SINGLE CLASSIC,
+# with the automatic start marker for each project, or nothing.
+docker_stop_projects() {
+  docker_stop_project "$container_project" "$container_dir" 'the Fluxer containers' "$1" cloudflared || true
+  docker_stop_project fluxer "$project_dir" 'the old Fluxer containers' "$2" traefik cloudflared || true
+  return 0
+}
+# Succeeds when the stop may turn on automatic start. While another action holds the lock, that action decides:
+# Stop has removed the marker, and an upgrade, a restore, or the move keeps or writes it. Only Start writes it at
+# its end, so a Start that this stop cuts short counts as on.
+docker_stop_may_mark() {
+  local record
+  lock_held || return 0
+  command -v jq >/dev/null || return 1
+  record=$(action_status_record) || return 1
+  jq -e '(.action == "start" or .action == "autostart") and .state == "running"' <<< "$record" >/dev/null 2>&1 ||
+    return 1
+  return 0
+}
+# Stops Fluxer within one time budget. Automatic start starts only the project of the current layout, so only that
+# project gets a marker. An upgrade, a restore or the move fails when Fluxer stops, and its cleanup can start
+# containers again. So while another action holds the lock, the stop repeats until the end of the stop.
+# Usage: docker_stop_fluxer
+docker_stop_fluxer() {
+  local budget single='' classic=''
+  budget=$(docker_stop_budget)
+  # The next array stop writes a new time.
+  rm -f -- "$docker_stop_began_file"
+  command -v docker >/dev/null || return 0
+  docker_stop_deadline=$(( SECONDS + budget ))
+  move_redact_classic
+  if docker_stop_may_mark; then
+    case "$(fluxer_layout)" in
+      container|moved) single=$container_autostart_file ;;
+      classic) classic=$project_dir/.unraid-autostart ;;
+    esac
+  fi
+  docker_stop_projects "$single" "$classic"
+  if lock_held; then
+    docker_stop_log "Another Fluxer action still runs. Fluxer stays stopped until it ends, for up to $(docker_stop_left "$docker_stop_most") seconds."
+    while lock_held && (( SECONDS < docker_stop_deadline )); do
+      sleep 2
+      docker_stop_projects "$single" "$classic"
+    done
+    docker_stop_projects "$single" "$classic"
+  fi
+  return 0
+}
 # Actions refuse to run while the move runs, or after it stopped before it finished.
 refuse_during_move() {
   case "$1" in
@@ -531,6 +736,11 @@ case "$action" in
       if [[ "$certificate_state" == expired ]]; then subject='Fluxer certificate expired'; fi
       notify_failure "$subject" "$message"
     fi
+    exit 0
+    ;;
+  docker_stopping)
+    [[ $# == 0 ]] || fail 'The Docker stop takes no arguments.'
+    docker_stop_fluxer
     exit 0
     ;;
   autostart)
@@ -683,7 +893,7 @@ case "$action" in
     if [[ $# == 1 ]] && ! container_backup_copy_due; then exit 0; fi
     ;;
   upgrade|restore|retention_set|retention_cleanup|auto_upgrade_set|auto_upgrade_run) ;;
-  *) fail 'Use setup, check, start, stop, status, setup_token, certificate_check, autostart, action_info, container_info, upgrade_info, upgrade, release_upgrade, restore_info, restore, backup_now, backup_settings, backup_restore, backup_copy_run, retention_info, retention_set, retention_cleanup, auto_upgrade_info, auto_upgrade_set, auto_upgrade_run, move_check, move, move_finish, or move_undo.' ;;
+  *) fail 'Use setup, check, start, stop, status, setup_token, certificate_check, autostart, docker_stopping, action_info, container_info, upgrade_info, upgrade, release_upgrade, restore_info, restore, backup_now, backup_settings, backup_restore, backup_copy_run, retention_info, retention_set, retention_cleanup, auto_upgrade_info, auto_upgrade_set, auto_upgrade_run, move_check, move, move_finish, or move_undo.' ;;
 esac
 
 mkdir -p -- "$(dirname -- "$lock_file")"

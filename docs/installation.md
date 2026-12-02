@@ -225,6 +225,7 @@ Do not run **Tools > New Permissions** on the `appdata` share. It gives every fi
 The plugin writes to `/var/log/fluxer-unraid.log`. Only root can read it. Unraid keeps `/var/log` in memory, so a reboot clears the log. Result lines start with the date and time and a label, such as `2026-12-02 03:00:00 Upgrade: Started.` The log receives:
 
 - Start, Stop, and automatic start results, such as `Start: Started.` or `Automatic start: Failed.` with the reason.
+- The stop before Unraid stops Docker, such as `Docker stop: Stopping the Fluxer containers within 50 seconds.` and `Docker stop: Stopped the Fluxer containers before Unraid stopped Docker, in 5 seconds.` The plugin also writes these lines to the Unraid syslog. A reboot clears the log, but a syslog server or a copy of the syslog on the flash drive can keep them.
 - The steps and results of upgrades, restores, backups, and the move, with the labels `Upgrade:`, `Scheduled upgrade:`, `Restore:`, `Backup:`, `Backup copy:`, `Move:`, `Finish move:`, and `Undo move:`. Each operation writes `Started.`, its steps, and then `Completed.` or `Failed.` with the reason.
 - The last 200 lines of the log of the `fluxer` container after a failed upgrade, or after a move that fails while Fluxer starts in the single container. A line such as `Upgrade: The last lines of the log of Fluxer *release* follow.` comes first. Docker deletes that container log when the plugin goes back, and it says why Fluxer did not start.
 - The output of Docker Compose and `fluxerd`. The plugin replaces the values of settings whose names contain words such as `SECRET`, `PASSWORD`, `TOKEN`, or `KEY`, and the Cloudflare token, with `[hidden]`. Still check a log excerpt before you share it.
@@ -262,11 +263,25 @@ CA Auto Update Applications can install a newer published plugin package when Fl
 
 Keep the Fluxer containers out of CA's **Docker Auto Update**. It has no template for them, so it restarts them on its own schedule, which takes Fluxer offline for a few minutes. In **Settings > Auto Update Applications > Docker Auto Update Settings**, set **Ignore 3rd Party Containers** to **Yes**, or set **Update All Docker Applications** to **No** and leave `fluxer` and `fluxer-cloudflared` off. Versions of the updater from before April 2026 have only the second setting. The status box on **Settings > Fluxer** warns while Docker Auto Update includes Fluxer. The Fluxer image changes only with **Upgrade Fluxer**, and the cloudflared image with **Start Fluxer** after a plugin update. [CA Docker updater](https://github.com/Squidly271/ca.update.applications/blob/master/source/ca.update.applications/usr/local/emhttp/plugins/ca.update.applications/scripts/updateDocker.php)
 
-**Start Fluxer** enables automatic start after Docker starts. **Stop Fluxer** disables that behavior. It gives Fluxer 130 seconds to stop. While the array is stopped, the status says "Start the Unraid array to manage Fluxer. Its settings and data stay on the array." and the setup form is hidden.
-
 Plugin removal deletes the plugin files, its daily jobs, and its package archives on the boot device. It keeps the containers, settings, secrets, data, and backups. Stop Fluxer before removing its management plugin. To delete everything, see [Remove Fluxer completely](#remove-fluxer-completely).
 
 To replace the Cloudflare Tunnel token, enter it under **Cloudflare Tunnel token** and select **Save tokens**. Then select **Start Fluxer** to apply it. Start creates the `fluxer-cloudflared` container again with the new token.
+
+### Stop and automatic start
+
+**Start Fluxer** enables automatic start after Docker starts. **Stop Fluxer** disables that behavior. It gives Fluxer 130 seconds to stop.
+
+When the array stops, also for a reboot or a shutdown, Unraid stops only the containers that it made from templates. It then gives Docker 30 seconds before it kills it. So the plugin stops Fluxer just before Unraid stops Docker, as **Stop Fluxer** does, but it keeps automatic start on. It stops `fluxer-cloudflared` first and gives it 5 seconds, then it stops `fluxer`.
+
+After this stop, Docker does not start the Fluxer containers again by itself. Automatic start does, when Docker starts. If Fluxer ran without automatic start, for example after you started the containers yourself, the plugin turns automatic start on, so that Fluxer comes back as before. It leaves automatic start off while **Stop Fluxer** or another action still runs. If a Start check fails when Docker starts, Fluxer stays stopped, and the log says why.
+
+At a reboot or a shutdown, Unraid forces the shutdown when the whole array stop takes longer than the **Shutdown time-out** in **Settings > Disk Settings**, 90 seconds by default. A forced shutdown can leave the array unclean, so the plugin keeps its stop within that time-out. The stop gets what is left of the time-out after the steps before it, such as the stop of VMs, less 40 seconds for the rest of the array stop. It gets at least 15 and at most 140 seconds. With the default time-out, that is about 50 seconds. When the steps before it leave less than 55 seconds, the stop still gets 15 seconds and can pass the time-out. When Docker Compose cannot stop the containers in time, the plugin stops the rest directly and still gives them 10 seconds, so the stop can take about 20 seconds longer. To give Fluxer the full 130 seconds that it asks for, set the time-out to 180 seconds or more, plus the time that your VMs take to stop. A time-out of 0 means no limit. With a UPS, check that its shutdown settings leave enough battery time for the longer time-out. Other array stops, such as one from the **Main** page, have no time limit, and Fluxer gets its full 130 seconds.
+
+If another Fluxer action runs when the array stops, such as an upgrade, a restore, the move, or a backup, the plugin stops Fluxer anyway. An action that needs Fluxer then fails, and its cleanup can start Fluxer again. So the plugin keeps Fluxer stopped until the action ends, within the same time. Retry the action after the array starts.
+
+It is not yet known whether Unraid also runs this stop when you stop Docker in **Settings > Docker**. Until a test confirms it, select **Stop Fluxer** before you stop Docker there, and **Start Fluxer** after you start Docker again.
+
+While the array is stopped, the status says "Start the Unraid array to manage Fluxer. Its settings and data stay on the array." and the setup form is hidden.
 
 ### Change settings after setup
 

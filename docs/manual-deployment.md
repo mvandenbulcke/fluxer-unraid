@@ -237,6 +237,7 @@ Local checks cover the upstream archive checksum, script syntax, secret creation
 | Search reindex after the move | **Reindex everything** fails in Fluxer `2026.1201.184727` with "Meilisearch adapter not initialised". A threads reindex on a community's page first works around it. See [Check your instance](moving.md#check-your-instance). |
 | **Undo the move** | Not yet tested on Unraid |
 | Single container setup on a new install, Stop, and automatic start | Not yet tested on Unraid |
+| Stop before Unraid stops Docker, at an array stop and at a reboot | Not yet tested on Unraid. On an Unraid 7.3.4 server, a read of the system scripts, with nothing stopped, showed that Unraid stops only its template containers, then kills Docker after 30 seconds. The notes in its `emhttp_event` script say that Unraid runs plugin `stopping` hooks when the array stop begins, and `stopping_docker` hooks before it stops Docker. Its `rc.local_shutdown` script limits the array stop only at a reboot or a shutdown. Whether a stop of Docker in **Settings > Docker** also runs the hook is not yet known. |
 | Single container upgrade, scheduled backups, backup copies, and restore | Not yet tested on Unraid |
 
 The public HTTPS setup wizard loads. These public checks passed. On December 2, 2026, the first three also returned HTTP 200 after each Start, upgrade, and restore.
