@@ -2,6 +2,12 @@
 
 Unraid® is a registered trademark of Lime Technology, Inc. This application is not affiliated with, endorsed, or sponsored by Lime Technology, Inc.
 
+[Documentation](README.md) · [Installation](installation.md) · [Move to the single container](moving.md) · [Troubleshooting](troubleshooting.md)
+
+This guide covers the classic layout: the old set of containers that the plugin ran up to version `2026.12.02.2`. New installs use Fluxer's single container instead. The plugin sets it up for you, as in [Installation](installation.md). To run the single container without the plugin, follow upstream's [Compose guide](https://docs.fluxer.com/operator/compose/) and [Unraid guide](https://docs.fluxer.com/operator/platforms/unraid/). To move a classic install, see [Move Fluxer to the single container](moving.md).
+
+Fluxer `2026.1124.80040` is the last release of the classic layout. It gets no more releases or security fixes. Use this guide to run, repair, or restore a classic install until you move it.
+
 The web app uses Cloudflare Tunnel and Traefik. Calls connect directly through two router port forwards to the NAS. Callers need no VPN.
 
 The website remains public with Fluxer account authentication. LiveKit detects the public IP address automatically. LAN callers use the same instance.
@@ -20,7 +26,7 @@ This project includes the official Fluxer Compose bundle for release `2026.1124.
 - At least 2 CPU cores, 4 GB of memory for Fluxer, and 20 GB of free disk space. Uploads need more space.
 - A public WAN address and router forwards for TCP 7881 and UDP 7882 to the NAS LAN address.
 
-Fluxer publishes its [host requirements](https://fluxer.com/selfhost) and [Compose guide](https://docs.fluxer.com/operator/docker-compose/). The Compose version requirement comes from its [override syntax](https://docs.docker.com/reference/compose-file/merge/#replace-value). Install [Compose Manager Plus](https://github.com/mstrhakr/compose_plugin) if the Compose command is absent.
+Fluxer publishes its [host requirements](https://fluxer.com/selfhost). Its current guides describe the single container only. The Compose version requirement comes from its [override syntax](https://docs.docker.com/reference/compose-file/merge/#replace-value). Install [Compose Manager Plus](https://github.com/mstrhakr/compose_plugin) if the Compose command is absent.
 
 ## Deploy
 
@@ -160,9 +166,9 @@ All eight Docker volumes use bind mounts under `FLUXER_DATA_DIR`. Traefik stores
 
 The native plugin replaces a `compose.ingress.yml` from an earlier plugin version during **Start Fluxer**. It refuses any other changed ingress file. Replace a changed file with the bundled copy at `/usr/local/emhttp/plugins/fluxer/bundle/compose.ingress.yml` before you start Fluxer. This update does not change the database, application keys, or tokens.
 
-The plugin can check for a supported bundled application upgrade each day at 04:00 in the NAS time zone. This setting is off by default. Clear **Enable automatic upgrades** and select **Save automatic upgrades** before a manual update or recovery. [Automatic upgrades](installation.md#enable-automatic-upgrades)
+The plugin can check for a supported bundled application upgrade each day at 04:00 in the NAS time zone. This setting is off by default. Clear **Enable automatic upgrades** and select **Save automatic upgrades** before a manual update or recovery. [Automatic upgrades](installation.md#automatic-upgrades-for-a-classic-install)
 
-Use the guided upgrade for the supported source releases and default project layout. Use these manual steps for other releases, custom Compose files, external data, or a release that adds settings. [Guided upgrade](installation.md#upgrade-the-fluxer-application)
+Use the guided upgrade for the supported source releases and default project layout. Use these manual steps for other releases, custom Compose files, external data, or a release that adds settings. [Guided upgrade](installation.md#upgrade-a-classic-install)
 
 1. Download the target Fluxer Compose release to a separate folder. Read its release notes.
 2. Compare the new Compose files, `Caddyfile`, and `.env.example` with the files in `/mnt/user/appdata/fluxer`. Check storage mounts, LiveKit settings, and port bindings. Note each active setting that the new `.env.example` adds. Prepare any override changes in the separate folder.
@@ -172,9 +178,9 @@ Use the guided upgrade for the supported source releases and default project lay
 
 Settings reads the installed release from `UPSTREAM.json`. Without step 4, it shows the old release.
 
-Fluxer documents database dumps, volume backups, and restore with the original release bundle. Adapt those steps to the bind mounts in this project. [Fluxer Compose upgrade guide](https://docs.fluxer.com/operator/docker-compose/#upgrade)
+Upstream no longer documents upgrades of the classic layout. Its old Compose guide now leads to the [moving guide](https://docs.fluxer.com/operator/moving/). The guided upgrade and these steps keep a complete copy of the project, which includes the database and uploads in `data/`.
 
-`FLUXER_TUNNEL_SUBNET` defaults to `172.30.90.0/24`. Change it before first start if that range overlaps another network. To change the NAS address, email, or domain, see [Change settings after setup](installation.md#change-settings-after-setup).
+`FLUXER_TUNNEL_SUBNET` defaults to `172.30.90.0/24`. Change it before first start if that range overlaps another network. To change the NAS address, email, or domain, see [Change classic settings after setup](installation.md#change-classic-settings-after-setup).
 
 ### Recover from an upgrade
 
@@ -186,7 +192,7 @@ If the status calls for recovery, use **Restore backup** in **Settings > Fluxer*
 
 Use the [manual restore steps](#restore-a-backup-by-hand) if the restore action is unavailable or the deployment uses custom storage. If you cannot identify a complete copy of the intended release and its data, follow the [troubleshooting guide](troubleshooting.md#request-support) before restarting.
 
-Check the service status and open the instance to check your data. The restored instance contains data only through the backup time. [Fluxer restore guide](https://docs.fluxer.com/operator/docker-compose/#restore-a-backup)
+Check the service status and open the instance to check your data. The restored instance contains data only through the backup time.
 
 The [retention setting](installation.md#set-a-backup-retention-period) applies to complete backups the plugin marks for cleanup. A project preserved by a restore stays available for manual recovery.
 
@@ -207,7 +213,7 @@ A backup from before a NAS address change cannot start on this NAS. Settings lis
 
 This section is the test record for the package. The other guides link here.
 
-Local checks cover the upstream archive checksum, script syntax, secret creation, key formats, and protection against a second setup. The merged Compose configuration binds both call ports to the saved NAS address. The automated tests cover the upgrade, restore, retention, and scheduled upgrade flows with a simulated Docker. They do not replace a test on Unraid.
+Local checks cover the upstream archive checksum, script syntax, secret creation, key formats, and protection against a second setup. The merged Compose configuration binds both call ports to the saved NAS address. The automated tests cover the upgrade, restore, retention, and scheduled upgrade flows with a simulated Docker. They also cover the single container setup, Start, upgrades, backups, restores, and the move. They do not replace a test on Unraid.
 
 | Area | Result |
 | --- | --- |
@@ -224,6 +230,9 @@ Local checks cover the upstream archive checksum, script syntax, secret creation
 | Backup retention and the daily cleanup | Not yet tested on Unraid |
 | Automatic upgrades and the daily upgrade check | Not yet tested on Unraid |
 | Daily certificate check and alert | Not yet tested on Unraid |
+| Single container setup, Start, Stop, and automatic start with Fluxer `2026.1201.184727` | Not yet tested on Unraid |
+| Single container upgrade, scheduled backups, **Back up now**, backup copies, and restore | Not yet tested on Unraid |
+| Move from a classic install, **Finish the move**, and **Undo the move** | Not yet tested on Unraid |
 
 The public HTTPS setup wizard loads. These public checks passed. On December 2, 2026, the first three also returned HTTP 200 after each Start, upgrade, and restore.
 

@@ -37,6 +37,7 @@ REQUIRED_BUNDLE_FILES = (
     "docs/README.md",
     "docs/installation.md",
     "docs/manual-deployment.md",
+    "docs/moving.md",
     "docs/troubleshooting.md",
     "LICENSE",
     "UPSTREAM.json",

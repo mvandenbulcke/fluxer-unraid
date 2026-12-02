@@ -46,6 +46,7 @@ FIXTURE_FILES = {
     "docs/README.md": b"# Documentation\n\nRead the installation guide.\n",
     "docs/installation.md": b"# Installation\n\nInstall the plugin from Apps.\n",
     "docs/manual-deployment.md": b"# Manual deployment\n\nUse the saved instance settings.\n",
+    "docs/moving.md": b"# Moving\n\nMove to the single container.\n",
     "docs/troubleshooting.md": b"# Troubleshooting\n\nRead the container logs.\n",
     "LICENSE": b"AGPL-3.0-only\n",
     "UPSTREAM.json": b'{"release":"fixture"}\n',
