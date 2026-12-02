@@ -141,7 +141,8 @@ The status box on **Settings > Fluxer** shows where the data folder is stored:
 
 - `Data folder:` shows the path. For a `/mnt/user` path, it also names each pool or disk that holds part of the folder.
 - A warning names any array disk that holds Fluxer data. Keep the `appdata` share on a pool. Array disks are slower and can pause while they spin up.
-- A note says when Fluxer reads its data through the `/mnt/user` share file system. An exclusive `appdata` share on a pool is faster.
+- A note says when Fluxer reads its data through the `/mnt/user` share file system. See [Use the pool directly](#use-the-pool-directly).
+- A warning says when Docker Auto Update restarts the Fluxer containers. See [Updates and removal](#updates-and-removal).
 - One line shows the certificate for your domain and its end date.
 
 Unraid also stores the plugin manifest and cached package on its boot device. Those plugin files are separate from Fluxer's application data.
@@ -153,6 +154,19 @@ To make a consistent backup:
 3. Select **Start Fluxer** after the backup completes.
 
 Keep the database and its matching application keys together for restoration. A plugin archive is not an application-data backup.
+
+### Use the pool directly
+
+Fluxer advises against running its database through `/mnt/user`, the Unraid share file system. Each database write then passes through that layer, which slows chat. Unraid skips the layer for an exclusive share, a share that is stored on one pool only. The project path stays `/mnt/user/appdata/fluxer`, and Unraid links it to the folder on the pool.
+
+1. Open **Shares > appdata**. Set **Primary storage** to the pool, set **Secondary storage** to **None**, and turn off NFS export for the share. Select **Apply**.
+2. Select **Refresh status** on **Settings > Fluxer**. `Data folder:` must name only that pool. If it names other pools or disks, move the `appdata` files to the pool first.
+3. Select **Stop Fluxer**, then stop the array in **Main**.
+4. In **Settings > Global Share Settings**, set **Permit exclusive shares** to **Yes**, and select **Apply**.
+5. Start the array. The **Shares** page now marks `appdata` as exclusive.
+6. Select **Start Fluxer**, then **Refresh status**. `Data folder:` shows the pool path, such as `/mnt/nand/appdata/fluxer/data`, and the note about `/mnt/user` is gone.
+
+Other containers that use `appdata` also skip the layer. Application keys, data, and backups stay in place.
 
 ### Keep the project folder private
 
@@ -209,7 +223,9 @@ A plugin update replaces the management code. It waits up to 60 seconds for a ru
 
 **Start Fluxer** also replaces a managed `compose.ingress.yml` from an earlier plugin version with the bundled file. It then recreates the Traefik and Cloudflare Tunnel containers. **Upgrade Fluxer** stays unavailable until Start has done this. Application keys and data stay unchanged. Automatic start after a reboot does the same. The plugin does not support custom changes to `compose.ingress.yml`. A changed file stops **Start Fluxer** and automatic start until you replace it with the bundled copy. See [the ingress message](troubleshooting.md#start-reports-local-ingress-changes).
 
-CA Auto Update Applications can install a newer published plugin package when Fluxer is selected for plugin updates. Use **Upgrade Fluxer** or enable automatic upgrades to apply its bundled application release. Keep individual Fluxer containers out of scheduled Docker updates so the services stay on the same release. [CA plugin updater](https://github.com/Squidly271/ca.update.applications/blob/master/source/ca.update.applications/usr/local/emhttp/plugins/ca.update.applications/scripts/updateApplications.php#L62-L98)
+CA Auto Update Applications can install a newer published plugin package when Fluxer is selected for plugin updates. Use **Upgrade Fluxer** or enable automatic upgrades to apply its bundled application release. With both on, a new plugin release upgrades Fluxer at the next 04:00 check without a visit to Settings. [CA plugin updater](https://github.com/Squidly271/ca.update.applications/blob/master/source/ca.update.applications/usr/local/emhttp/plugins/ca.update.applications/scripts/updateApplications.php#L62-L98)
+
+Keep the Fluxer containers out of CA's **Docker Auto Update**. It has no template for them, so it stops and starts every selected container one by one in name order. The database then stops before the services that use it, and Fluxer is offline for a few minutes. In **Settings > Auto Update Applications > Docker Auto Update Settings**, set **Ignore 3rd Party Containers** to **Yes**, or set **Update All Docker Applications** to **No** and leave the `fluxer-` containers off. The status box on **Settings > Fluxer** warns while Docker Auto Update includes Fluxer. The Fluxer images change only with a new release, through **Upgrade Fluxer**. [CA Docker updater](https://github.com/Squidly271/ca.update.applications/blob/master/source/ca.update.applications/usr/local/emhttp/plugins/ca.update.applications/scripts/updateDocker.php)
 
 **Start Fluxer** enables automatic start after Docker starts. **Stop Fluxer** disables that behavior. It gives each container 60 seconds to stop. While the array is stopped, the status says "Start the Unraid array to manage Fluxer. Its settings and data stay on the array." and the setup form is hidden.
 

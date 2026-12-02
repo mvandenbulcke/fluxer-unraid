@@ -23,7 +23,7 @@ Unraid® is a registered trademark of Lime Technology, Inc. This application is 
 
 ## Read the status and logs
 
-Open **Settings > Fluxer** and select **Refresh status**. The status box shows the Docker status of each service, such as `api: Up 3 minutes (healthy)` or `seaweedfs-init: Exited (0) 2 minutes ago`. A stopped service shows its exit code. Below the services, the box shows the data folder and the certificate end date. For one container, open **Docker**, select its icon, then select **Logs**.
+Open **Settings > Fluxer** and select **Refresh status**. The status box shows the Docker status of each service, such as `api: Up 3 minutes (healthy)` or `seaweedfs-init: Exited (0) 2 minutes ago`. A stopped service shows its exit code. Below the services, the box shows the data folder, storage and Docker Auto Update notes, and the certificate end date. [Status notes](#status-notes) explains each note. For one container, open **Docker**, select its icon, then select **Logs**.
 
 Settings shows the last Start, Stop, or automatic start result under the buttons. Each other action reports next to its own button. The upgrade and restore cards show their last status.
 
@@ -147,9 +147,15 @@ An outdated-client message needs a compatible client update. For a delay without
 
 ## Messages pause or reconnect
 
+If every message takes a moment to appear, read the status box first. A note about the `/mnt/user` share file system means that each database write passes through that layer. See [Use the pool directly](installation.md#use-the-pool-directly).
+
 Keep WebSockets enabled for the hostname. Exclude `/.well-known/fluxer`, `/api/`, `/gateway`, and `/livekit/` from browser challenges and external login screens. Keep Rocket Loader and HTML caching off for this hostname. See [Fluxer's Cloudflare guidance](https://docs.fluxer.com/operator/reverse-proxy/#cloudflare).
 
 The public checks include instance discovery, API health, app readiness, and a Gateway WebSocket handshake. A handshake checks transport connectivity. Authenticated message delivery needs a separate test with two accounts.
+
+## Fluxer restarts every night
+
+When all Fluxer containers restart at the same time each night, check CA **Docker Auto Update**. The status box warns while it includes Fluxer. It stops the containers one by one in name order, so the database stops before the services that use it, and their logs show connection errors. See [Updates and removal](installation.md#updates-and-removal) for the setting.
 
 ## Calls have no audio or video
 
@@ -313,6 +319,14 @@ The scheduled upgrade writes `Scheduled upgrade: Skipped` with the release and o
 | Backup retention: Cannot remove *backup*. Also: Cannot detach an expired Fluxer backup. | Unraid also sends an alert. Check that the backup folder is on a mounted pool with normal permissions. Delete the backup yourself if needed. |
 | Enter a retention period from 0 to 3650 days. Also: The retention settings path must be a regular file., Cannot create the retention settings file., Cannot save the retention settings., The controller could not save retention settings. | Enter a whole number from 0 to 3650. Check the `fluxer-upgrades` permissions. |
 | Cannot save the automatic upgrade setting. Also: Automatic upgrades require jq., Select on or off for automatic upgrades., The controller could not save automatic upgrades. | Check the `fluxer-upgrades` permissions and free space, then save again. |
+
+### Status notes
+
+| Message | What to do |
+| --- | --- |
+| Some Fluxer data is on array disks: *disks*. Keep the appdata share on a pool. Array disks are slower and can pause while they spin up. | Select **Stop Fluxer**. In **Shares > appdata**, set the mover action to move files from the array to the pool, then run the mover in **Main**. Select **Start Fluxer** when it finishes. |
+| Fluxer reads its data through the /mnt/user share file system, which slows the database. Make the appdata share an exclusive share on its pool. | See [Use the pool directly](installation.md#use-the-pool-directly). |
+| Docker Auto Update restarts the Fluxer containers one by one in name order, so the database stops before the services that use it. Set Ignore 3rd Party Containers to Yes in Settings > Auto Update Applications > Docker Auto Update Settings. | Change the setting, or turn off updates for the `fluxer-` containers. See [Fluxer restarts every night](#fluxer-restarts-every-night). |
 
 ### Certificate
 
