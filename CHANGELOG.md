@@ -10,7 +10,7 @@ New installs now run Fluxer in its official single container. Classic installs, 
 
 **Fluxer release**
 
-- Bundle Fluxer `2026.1201.184727` as the single container image `ghcr.io/fluxerapp/fluxer`, pinned by digest in `unraid-plugin/container/release.json`. Pin cloudflared `2026.10.3` by digest too.
+- Bundle Fluxer `2026.1201.184727` as the single container image `ghcr.io/fluxerapp/fluxer`, pinned by digest in `unraid-plugin/container/release.json`. Pin cloudflared `2026.10.3` by digest too. The package build refuses a `release.json` without these pins.
 - Classic installs keep the bundled Fluxer `2026.1124.80040`, the last release of the old layout. Upstream gives that layout no more releases or security fixes.
 
 **New installs**

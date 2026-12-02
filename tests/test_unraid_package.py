@@ -61,7 +61,15 @@ FIXTURE_FILES = {
     "unraid-plugin/scripts/fluxerctl": b"#!/bin/bash\nexit 0\n",
     "unraid-plugin/event/docker_started": b"#!/bin/bash\nexit 0\n",
     "unraid-plugin/images/fluxer.svg": b'<svg xmlns="http://www.w3.org/2000/svg"/>\n',
+    "unraid-plugin/container/release.json": json.dumps({
+        "release": "2026.1201.184727",
+        "image": "ghcr.io/fluxerapp/fluxer:2026.1201.184727@sha256:" + "a" * 64,
+        "cloudflared": "cloudflare/cloudflared:2026.10.3@sha256:" + "b" * 64,
+        "source_commit": "c" * 40,
+        "checked_on": "2026-12-02",
+    }).encode() + b"\n",
 }
+CONTAINER_RELEASE = "unraid-plugin/container/release.json"
 PRIVATE_RUNTIME_PATHS = (
     ".env", "secrets/cloudflare-dns-token", "secrets/cloudflare-tunnel-token",
     "data/postgres-data/database", "backups/settings.env", "dist/old-release.txt",
@@ -476,6 +484,46 @@ class UnraidPackageTests(unittest.TestCase):
         self.assertIn("\nname: fluxer-container\n", compose)
         self.assertIn("    image: ${FLUXER_IMAGE:?", compose)
         self.assertIn("    image: ${CLOUDFLARED_IMAGE:?", compose)
+
+    def test_build_checks_the_single_container_release(self):
+        valid = json.loads(FIXTURE_FILES[CONTAINER_RELEASE])
+        image = "ghcr.io/fluxerapp/fluxer:2026.1201.184727@sha256:"
+        cloudflared = "cloudflare/cloudflared:2026.10.3@sha256:"
+        cases = (
+            (b'{"release": ', "is not valid JSON"),
+            (b"[]", "must hold a JSON object."),
+            ({key: value for key, value in valid.items() if key != "image"}, "needs image as a string."),
+            ({**valid, "cloudflared": None}, "needs cloudflared as a string."),
+            ({**valid, "release": "2026.12.1"}, "must look like 2026.1201.184727."),
+            ({**valid, "image": "ghcr.io/fluxerapp/fluxer:2026.1201.184727"},
+             "must be ghcr.io/fluxerapp/fluxer:<release>@sha256:<64 hex digits>."),
+            ({**valid, "image": image + "a" * 63}, "must be ghcr.io/fluxerapp/fluxer:<release>@sha256:<64 hex digits>."),
+            ({**valid, "image": "docker.io/fluxerapp/fluxer:2026.1201.184727@sha256:" + "a" * 64},
+             "must be ghcr.io/fluxerapp/fluxer:<release>@sha256:<64 hex digits>."),
+            ({**valid, "image": "ghcr.io/fluxerapp/fluxer:2026.1127.90000@sha256:" + "a" * 64},
+             "The image tag 2026.1127.90000 in unraid-plugin/container/release.json must equal the release 2026.1201.184727."),
+            ({**valid, "cloudflared": "cloudflare/cloudflared:2026.10.3"},
+             "must be cloudflare/cloudflared:<version>@sha256:<64 hex digits>."),
+            ({**valid, "cloudflared": cloudflared + "B" * 64},
+             "must be cloudflare/cloudflared:<version>@sha256:<64 hex digits>."),
+            ({**valid, "source_commit": "219b478"}, "must be the 40 character upstream commit of the release."),
+            ({**valid, "checked_on": "2026-13-02"}, "must be a date such as 2026-12-02."),
+        )
+        for index, (contents, message) in enumerate(cases):
+            with self.subTest(message=message, index=index):
+                self.write_source(CONTAINER_RELEASE, contents if isinstance(contents, bytes) else json.dumps(contents).encode())
+                output = self.base / f"rejected-release-{index}"
+                result = self.build(output)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertTrue(result.stderr.startswith("Build failed: "), result.stderr)
+                self.assertFalse(output.exists())
+        (self.source / CONTAINER_RELEASE).unlink()
+        result = self.build(self.base / "rejected-missing-release")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"Required package file is missing: {CONTAINER_RELEASE}", result.stderr)
+        self.write_source(CONTAINER_RELEASE, FIXTURE_FILES[CONTAINER_RELEASE])
+        self.build_successfully()
 
     def test_archive_bytes_do_not_depend_on_output_folder_or_source_metadata(self):
         first = self.build_successfully()

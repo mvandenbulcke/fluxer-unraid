@@ -22,7 +22,7 @@ The package carries two Fluxer layouts:
 | `unraid-plugin/scripts/container.sh` and `move.sh` | Single container | The controller code for the single container and the move |
 | The upstream bundle at the top of the repository, `UPSTREAM.json`, `unraid-plugin/upgrade.tsv`, and `unraid-plugin/managed-ingress.txt` | Classic | The old set of containers, its guided upgrade, and the managed ingress file |
 
-The builder packages every file in `unraid-plugin/` with a known file type, so new files in `unraid-plugin/container/` need no builder change. A guide in `docs/` needs a line in `REQUIRED_BUNDLE_FILES` in `tools/build-unraid-plugin.py`, and a matching entry in `FIXTURE_FILES` in `tests/test_unraid_package.py`. The builder does not read `release.json`. The package tests check its format.
+The builder packages every file in `unraid-plugin/` with a known file type, so new files in `unraid-plugin/container/` need no builder change. A guide in `docs/` needs a line in `REQUIRED_BUNDLE_FILES` in `tools/build-unraid-plugin.py`, and a matching entry in `FIXTURE_FILES` in `tests/test_unraid_package.py`. The builder checks `release.json` and stops with a message when the file is missing or invalid.
 
 `release.json` looks like this:
 
@@ -36,7 +36,7 @@ The builder packages every file in `unraid-plugin/` with a known file type, so n
 }
 ```
 
-The tag in `image` must equal `release`. The controller refuses a file with another layout, and Settings then asks to reinstall the plugin. Setup, the move, and **Upgrade Fluxer** write `release`, `image`, and `cloudflared` to the `.env` of the single container. **Start Fluxer** writes `cloudflared` when it differs. `source_commit` and `checked_on` record the review for maintainers.
+The tag in `image` must equal `release`. `image` and `cloudflared` must each end with `@sha256:` and 64 lowercase hexadecimal digits. `source_commit` is the full 40 character commit, and `checked_on` a date. The builder refuses a file with another layout. The controller refuses it too, and Settings then asks to reinstall the plugin. Setup, the move, and **Upgrade Fluxer** write `release`, `image`, and `cloudflared` to the `.env` of the single container. **Start Fluxer** writes `cloudflared` when it differs. `source_commit` and `checked_on` record the review for maintainers.
 
 ## Bump the single container release
 

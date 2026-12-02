@@ -63,6 +63,7 @@ PLUGIN_SUFFIXES = {
 }
 FORBIDDEN_COMPONENTS = {".git", ".env", "data", "secrets", "backups", "dist"}
 MANAGED_INGRESS_LIST = "unraid-plugin/managed-ingress.txt"
+CONTAINER_RELEASE = "unraid-plugin/container/release.json"
 
 
 def fail(message: str) -> None:
@@ -251,6 +252,45 @@ def check_upgrade_manifest(source: Path) -> None:
             fail("The upgrade manifest must cover all deployment files.")
 
 
+# The patterns of container_read_bundle in unraid-plugin/scripts/container.sh. The controller refuses a
+# release.json that does not match them, and then Setup, Start, upgrades and the move cannot run.
+FLUXER_IMAGE_PATTERN = re.compile(r"ghcr\.io/fluxerapp/fluxer:([0-9.]+)@sha256:[0-9a-f]{64}")
+CLOUDFLARED_IMAGE_PATTERN = re.compile(r"cloudflare/cloudflared:[0-9.]+@sha256:[0-9a-f]{64}")
+
+
+def check_container_release(source: Path) -> None:
+    """Check the release of the single container that the controller reads from release.json."""
+    path = source_file(source, CONTAINER_RELEASE)
+    try:
+        release = json.loads(path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        fail(f"{CONTAINER_RELEASE} is not valid JSON: {error}")
+    if not isinstance(release, dict):
+        fail(f"{CONTAINER_RELEASE} must hold a JSON object.")
+    for key in ("release", "image", "cloudflared", "source_commit", "checked_on"):
+        if not isinstance(release.get(key), str):
+            fail(f"{CONTAINER_RELEASE} needs {key} as a string.")
+    version = release["release"]
+    if not RELEASE_PATTERN.fullmatch(version):
+        fail(f"The release {version!r} in {CONTAINER_RELEASE} must look like 2026.1201.184727.")
+    image = FLUXER_IMAGE_PATTERN.fullmatch(release["image"])
+    if not image:
+        fail(f"The image in {CONTAINER_RELEASE} must be ghcr.io/fluxerapp/fluxer:<release>@sha256:<64 hex digits>.")
+    if image.group(1) != version:
+        fail(f"The image tag {image.group(1)} in {CONTAINER_RELEASE} must equal the release {version}.")
+    if not CLOUDFLARED_IMAGE_PATTERN.fullmatch(release["cloudflared"]):
+        fail(f"The cloudflared image in {CONTAINER_RELEASE} must be cloudflare/cloudflared:<version>@sha256:<64 hex digits>.")
+    if not re.fullmatch(r"[0-9a-f]{40}", release["source_commit"]):
+        fail(f"source_commit in {CONTAINER_RELEASE} must be the 40 character upstream commit of the release.")
+    checked = release["checked_on"]
+    try:
+        dated = bool(re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", checked)) and bool(dt.date.fromisoformat(checked))
+    except ValueError:
+        dated = False
+    if not dated:
+        fail(f"checked_on in {CONTAINER_RELEASE} must be a date such as 2026-12-02.")
+
+
 def version_key(value: str) -> tuple[int, ...]:
     return tuple(map(int, value.split(".")))
 
@@ -404,6 +444,7 @@ def main() -> int:
     changes = release_notes(source, version, since)
     managed_ingress_digests(source)
     check_upgrade_manifest(source)
+    check_container_release(source)
     inventory = package_inventory(source)
     output.mkdir(parents=True, exist_ok=True)
     archive = output / f"fluxer-unraid-{version}.tar.gz"
