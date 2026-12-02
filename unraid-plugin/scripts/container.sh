@@ -854,14 +854,23 @@ container_install_compose() {
 }
 
 # Sets CLOUDFLARED_IMAGE in the entered .env to the image in release.json, so that a plugin update that pins
-# another cloudflared reaches existing installs at their next Start. Sets container_old_cloudflared to the
+# another cloudflared reaches existing installs at their next Start. Downloads the image first: Docker Compose
+# starts no container when it cannot download an image, as at a start without internet access. Without the new
+# image, Fluxer starts with the old one and the next Start tries again. Sets container_old_cloudflared to the
 # image that it replaced, or to nothing.
 container_update_cloudflared() {
   local current
+  local -a foreground=()
   container_old_cloudflared=''
   container_read_bundle || fail 'The bundled release file is missing or invalid. Reinstall the Fluxer plugin.'
   current=$(env_value CLOUDFLARED_IMAGE .env) || current=''
   [[ "$current" != "$bundled_cloudflared" ]] || return 0
+  if [[ -t 0 ]]; then foreground=(--foreground); fi
+  if [[ -n "$current" ]] &&
+    ! container_logged timeout "${foreground[@]}" --kill-after=60 "$start_timeout" docker pull "$bundled_cloudflared"; then
+    container_log "$container_log_label" 'Cannot download the new cloudflared image. Fluxer starts with the old one. The next Start tries again.'
+    return 0
+  fi
   check_container_dir_entered
   container_env_set .env CLOUDFLARED_IMAGE "$bundled_cloudflared" || fail 'Cannot save the new cloudflared image in .env.'
   container_log "$container_log_label" "Updated cloudflared to ${bundled_cloudflared%%@*}."

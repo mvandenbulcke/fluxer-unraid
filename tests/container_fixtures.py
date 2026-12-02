@@ -22,7 +22,8 @@ Scenario keys (all optional):
   health                   {image: "healthy" | "starting" | "unhealthy" | "exited"} after a start (default healthy)
   health_after_restore     the health after docker exec fluxer fluxerd restore (default healthy)
   up_fail, stop_fail       compose up or stop exits 1
-  pull_fail                [image, ...] that docker pull cannot download
+  pull_fail                [image, ...] that docker pull cannot download. Compose up then starts nothing while one
+                           of them is missing.
   stop_after_pull          the fluxer container exits after a docker pull, as when someone stops it meanwhile
   config_fail              compose config exits 1
   config_patch             a dict merged into the compose config output
@@ -817,6 +818,12 @@ class FakeDocker:
                 return 1
             force = "--force-recreate" in args
             wanted = [argument for argument in args if not argument.startswith("-")] or services
+            # Compose first downloads the images that are missing, and starts nothing when a download fails.
+            for service in services:
+                image = values["FLUXER_IMAGE"] if service == "fluxer" else values["CLOUDFLARED_IMAGE"]
+                if service in wanted and image not in self.state["images"] and image in self.scenario.get("pull_fail", []):
+                    self.err(f"Error response from daemon: pull access denied for {image}")
+                    return 1
             for service in services:
                 if service in wanted and self.start_container(project_dir, service, values, force):
                     return 1

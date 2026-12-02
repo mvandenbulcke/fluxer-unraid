@@ -612,9 +612,34 @@ class CheckStartStopTests(ContainerTestCase):
         self.assertEqual(self.container_state("fluxer")["image"], OLD_IMAGE)
         self.assertEqual([event["image"] for event in self.events("image_rm")], [OLD_CLOUDFLARED])
         self.assertEqual(self.info()["release"]["installed"], OLD_RELEASE)
+        self.assertEqual([event["image"] for event in self.events("pull")], [BUNDLED_CLOUDFLARED])
         result = self.success("start")
         self.assertNotIn("Updated cloudflared", result.stdout)
         self.assertEqual(env.read_text(), after)
+        self.assertEqual([event["image"] for event in self.events("pull")], [BUNDLED_CLOUDFLARED])
+
+    def test_start_keeps_the_old_cloudflared_image_when_the_new_one_cannot_be_downloaded(self):
+        # Compose starts nothing when it cannot download an image, as at an automatic start without internet access.
+        self.start_with_an_earlier_plugin()
+        env = self.container / ".env"
+        before = env.read_text()
+        self.success("stop")
+        self.scenario(pull_fail=[BUNDLED_CLOUDFLARED])
+        result = self.success("start")
+        self.assertEqual(len(re.findall(rf"^{DATED} Start: Cannot download the new cloudflared image. Fluxer starts "
+                                        r"with the old one. The next Start tries again.\n", result.stdout, re.MULTILINE)), 1)
+        self.assertNotIn("Updated cloudflared", result.stdout)
+        self.assert_no_secrets(result.stdout + result.stderr)
+        self.assertEqual(env.read_text(), before)
+        self.assertEqual(self.container_state()["status"], "running")
+        self.assertEqual(self.container_state("fluxer-cloudflared")["image"], OLD_CLOUDFLARED)
+        self.assertEqual(self.events("image_rm"), [])
+        # The next Start with internet access brings the new image.
+        self.scenario(pull_fail=[])
+        result = self.success("start")
+        self.assertRegex(result.stdout, rf"\n{DATED} Start: Updated cloudflared to {re.escape(BUNDLED_CLOUDFLARED.split('@')[0])}.\n")
+        self.assertEqual(self.container_state("fluxer-cloudflared")["image"], BUNDLED_CLOUDFLARED)
+        self.assertEqual([event["image"] for event in self.events("image_rm")], [OLD_CLOUDFLARED])
 
     def test_new_tunnel_token_recreates_only_an_existing_cloudflared(self):
         self.setup_instance()
