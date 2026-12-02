@@ -1317,6 +1317,50 @@ class BackupTests(ContainerTestCase):
         self.assertEqual(len(restores), 1)
         self.assertEqual((restores[0]["archive"], restores[0]["bytes"]), ("-", len(chosen.read_bytes())))
 
+    def test_restore_of_a_copy_refills_the_data_folder_after_a_lost_pool(self):
+        copy = self.mnt / "user/backups/fluxer"
+        self.success("backup_settings", "daily", "7", "3", str(copy))
+        chosen = self.write_backup(backup_name("20261130-030000"), folder=copy, contents=b"copied archive " * 100)
+        in_data = self.write_backup(backup_name("20261201-030000"))
+        self.touch_private(self.container / ".unraid/initialized")
+        self.success("stop")
+        for lost in ("missing", "empty"):
+            with self.subTest(lost=lost):
+                # The pool failed and was made again, so the data folder is gone or empty.
+                shutil.rmtree(self.data)
+                if lost == "empty":
+                    self.data.mkdir(mode=0o755)
+                    self.failure("start", message=f"The data folder {self.data} is empty.")
+                else:
+                    self.failure("start", message=f"The data folder {self.data} is missing.")
+                self.clear_docker_log()
+                # The folder must still be on a mounted pool or disk.
+                self.env["FAKE_MOUNTS"] = str(self.mnt / "zfs-capacity")
+                self.restore(f"copy/{chosen.name}", ok=False)
+                self.assertEqual(self.operation_file()["message"], f"{self.mnt}/nand is not mounted. Start the array, then retry.")
+                self.assertEqual(self.data.exists(), lost == "empty")
+                self.env["FAKE_MOUNTS"] = ":".join(str(self.mnt / name) for name in ("nand", "zfs-capacity", "disk1", "disk2"))
+                # A backup that was in the lost data folder cannot refill it.
+                self.restore(f"data/{in_data.name}", ok=False)
+                self.assertEqual(self.events("run_restore"), [])
+                result = self.restore(f"copy/{chosen.name}")
+                self.assertEqual(self.operation_file()["state"], "completed")
+                if lost == "missing":
+                    self.assertRegex(result.stdout, rf"\n{DATED} Restore: Created the missing data folder {re.escape(str(self.data))}.\n")
+                else:
+                    self.assertNotIn("Created the missing data folder", result.stdout)
+                self.assertEqual(mode(self.data), 0o700)
+                self.assertEqual((self.data.stat().st_uid, self.data.stat().st_gid), (os.getuid(), os.getgid()))
+                restores = self.events("run_restore")
+                self.assertEqual([(event["archive"], event["bytes"]) for event in restores], [("-", len(chosen.read_bytes()))])
+                self.assertEqual(len(self.events("restore_filled")), 1, "fluxerd made the database and secrets.env")
+                self.assertTrue((self.data / "secrets.env").is_file())
+                self.assertEqual(self.events("backup"), [], "Fluxer did not run, so there is no safety backup")
+                self.assertEqual(self.container_state()["status"], "running")
+                self.success("stop")
+                self.success("start")
+                self.success("stop")
+
     def test_failed_restore_restores_the_safety_backup(self):
         chosen = self.write_backup(backup_name("20261201-030000"))
         safety = backup_name("20261202-120000")

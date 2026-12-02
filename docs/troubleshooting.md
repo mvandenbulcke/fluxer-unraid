@@ -90,11 +90,13 @@ Setup, Start, and the move check the data folder. The message names the rule:
 | The data folder *path* is missing. Check that its pool or disk is mounted. Also: The data folder is missing. Check that its pool or disk is mounted. | Start the array and check the pool in **Main**. |
 | The data folder *path* is empty. Check that its pool or disk is mounted, or restore a backup. | See below. |
 
-Start refuses an empty data folder after Fluxer was healthy once, because a pool that is not mounted can look empty. First check that the pool is mounted and that the path in `/mnt/user/appdata/fluxer-container/.env` is right. If the data is really lost, start a new empty instance and restore a backup over it:
+Start refuses an empty data folder after Fluxer was healthy once, because a pool that is not mounted can look empty. First check in **Main** that the pool is mounted, and that `FLUXER_DATA_FOLDER` in `/mnt/user/appdata/fluxer-container/.env` names the right folder. If the pool was lost, restore a copy of a backup:
 
-1. Delete the marker with `rm /mnt/user/appdata/fluxer-container/.unraid/initialized`.
-2. Select **Start Fluxer** and wait until the status shows `fluxer: Up ... (healthy)`.
-3. Restore the newest backup from the copy folder under **Backups**.
+1. Create the pool again in **Main** with the same name, and start the array.
+2. If `/mnt/user/appdata/fluxer-container` was on that pool too, it is gone as well. Set up Fluxer again in **Settings > Fluxer** with the same domain and data folder, and save the Cloudflare Tunnel token. Enter the copy folder under **Backups** and select **Save backup settings**.
+3. Under **Backups**, select **Restore** next to the newest backup in the copy folder, and confirm.
+
+A restore from the copy folder creates a missing data folder, gives it to the Fluxer user with mode 700, and fills it from the backup, with the passwords and keys. Fluxer then starts. The data folder must still follow the rules in [Choose the data folder](installation.md#choose-the-data-folder), so the pool must be mounted. The backups in the data folder were lost with the pool. If your only backup is elsewhere, put it in the copy folder first and keep its file name.
 
 ## Folder permissions
 

@@ -9,6 +9,8 @@ fill in classic_compose() for the classic project. It keeps its state in one JSO
 "scenario" dict that tests change to make commands fail or report other results. Every call is also
 appended to FAKE_DOCKER_LOG as {"args": [...], "cwd": "...", "stdin": bytes or null}.
 
+Like Docker with create_host_path: false, compose up and compose run refuse a data folder that does not exist.
+
 A fluxer container that starts a newer release on data of an older one first backs up the database, like
 fluxerd: it needs 2.2 times the size of <data>/postgres free (the df shims set the free space). Without it,
 fluxerd exits, Docker restarts the container again and again, and the log says why.
@@ -26,7 +28,8 @@ Scenario keys (all optional):
   config_patch             a dict merged into the compose config output
   backup_fail              "nospace" or "error" for fluxerd backup
   backup_names             [file name, ...] that the next backups use
-  restore_fail             [archive file name or "-", ...] that compose run restore cannot restore
+  restore_fail             [archive file name or "-", ...] that compose run restore cannot restore. A restore into
+                           an empty data folder makes the database and secrets.env first, as fluxerd does.
   exec_restore_fail        docker exec fluxer fluxerd restore exits 1
   image_rm_fail            docker image rm exits 1
   logs                     {container name: text} for docker logs, in place of the log of the container
@@ -706,6 +709,8 @@ class FakeDocker:
             return 1
         if existing and existing["status"] == "running" and existing["image"] == image and not force:
             return 0
+        if service == "fluxer" and not self.data_folder_ready(values):
+            return 1
         fluxer_env = read_env(project_dir / "fluxer.env")
         kept = existing and existing["image"] == image and not force
         container = {
@@ -736,6 +741,14 @@ class FakeDocker:
         self.state["containers"][name] = container
         self.event("start", container=name, image=image)
         return 0
+
+    def data_folder_ready(self, values):
+        """compose.yaml binds the data folder with create_host_path: false, so Docker refuses a missing one."""
+        data = values["FLUXER_DATA_FOLDER"]
+        if Path(data).is_dir():
+            return True
+        self.err(f'Error response from daemon: invalid mount config for type "bind": bind source path does not exist: {data}')
+        return False
 
     def admin_made(self, data_folder):
         made = self.state.setdefault("admin_made", [])
@@ -838,10 +851,14 @@ class FakeDocker:
             index += 1
         if args[index:index + 1] != ["fluxer"]:
             return 93
+        if not self.data_folder_ready(values):
+            return 1
         command = args[index + 1:]
         if command[:1] == ["restore"]:
             archive = command[-1]
             details = {"archive": archive}
+            data_folder = Path(values["FLUXER_DATA_FOLDER"])
+            fresh = not any(data_folder.iterdir())
             if archive == "-":
                 data = self.read_stdin()
                 details.update(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
@@ -855,6 +872,14 @@ class FakeDocker:
             if (Path(archive).name if archive != "-" else "-") in self.scenario.get("restore_fail", []):
                 self.err("fluxerd restore: the backup comes from a newer release")
                 return 1
+            if fresh:
+                # fluxerd makes a new database and secrets.env, then puts the secrets of the backup into the file.
+                (data_folder / "postgres").mkdir(mode=0o700)
+                (data_folder / "postgres/PG_VERSION").write_text("17\n")
+                secrets = data_folder / "secrets.env"
+                secrets.write_text(f"FLUXER_SECRET_KEY_BASE={FLUXER_SECRET}\n")
+                secrets.chmod(0o600)
+                self.event("restore_filled", data_folder=str(data_folder))
             self.admin_made(values["FLUXER_DATA_FOLDER"])
             self.out(f"restored the backup of {read_env(project_dir / 'fluxer.env').get('FLUXER_DOMAIN', DOMAIN)}")
             return 0

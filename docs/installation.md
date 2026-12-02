@@ -200,6 +200,8 @@ The result says "Restored the backup from *time*. Anything posted after it is go
 
 A restore keeps the installed Fluxer release. Fluxer restores backups from the same or an earlier release only. To restore a backup from a newer release, upgrade first. See [Fluxer's backup guide](https://docs.fluxer.com/operator/backups/).
 
+A restore from the copy folder also works when the data folder is missing or empty, such as after a lost pool. The plugin then creates the folder for the Fluxer user, and Fluxer fills it from the backup. See [The data folder is refused](troubleshooting.md#the-data-folder-is-refused).
+
 ### Keep the Fluxer folder private
 
 Docker runs the files in the Fluxer folder as root. The plugin refuses a Fluxer folder that other users can change:

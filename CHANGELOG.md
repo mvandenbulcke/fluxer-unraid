@@ -18,7 +18,7 @@ New installs now run Fluxer in its official single container. Classic installs, 
 - Setup asks for the domain, the data folder, the NAS LAN address, and the Cloudflare Tunnel token. It no longer asks for a certificate email or a DNS API token.
 - The plugin writes `compose.yaml`, `.env`, `fluxer.env`, and the token file in `/mnt/user/appdata/fluxer-container`, and runs the containers `fluxer` and `fluxer-cloudflared`. The tunnel route is HTTP `fluxer:8080`. The call ports bind to the NAS LAN address.
 - The data folder must be on a pool or an array disk with XFS, Btrfs, ZFS, or ext4. Setup refuses `/mnt/user`, `/mnt/user0`, Unassigned Devices, remote shares, symbolic links, and a share whose mover moves the files off the device. It suggests `appdata/fluxer-data` on each mounted pool, and gives the folder to the Fluxer user with mode 700.
-- Start refuses an empty data folder after Fluxer was healthy once, because a pool that is not mounted can look empty.
+- Start refuses an empty data folder after Fluxer was healthy once, because a pool that is not mounted can look empty. A restore from the copy folder still works then. After a lost pool, it also creates the missing data folder for the Fluxer user.
 - **Show setup token** reads the token from the running container.
 - `compose.override.yaml` and `fluxer.env` are yours to change. The plugin replaces a changed `compose.yaml` with the bundled one and keeps your copy as `compose.yaml.replaced`.
 

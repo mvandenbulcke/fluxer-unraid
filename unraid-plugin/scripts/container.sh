@@ -823,8 +823,10 @@ container_check_config() {
 }
 
 # The checks before Start, upgrades and restores. Enters the Fluxer folder and sets container_data.
+# With restore, the data folder can be missing or empty, as after a lost pool. Its path rules still apply.
+# Usage: container_check [restore]
 container_check() {
-  local error
+  local error mode=${1:-}
   [[ -f "$container_dir/.env" && -f "$container_dir/fluxer.env" ]] ||
     fail 'The Fluxer settings are incomplete. Set up Fluxer in Settings > Fluxer.'
   check_runtime "$container_dir/.env"
@@ -837,6 +839,7 @@ container_check() {
   [[ -n "$container_data" ]] || fail 'The data folder is not set. Set up Fluxer in Settings > Fluxer.'
   error=$(data_folder_error "$container_data")
   [[ -z "$error" ]] || fail "$error"
+  [[ "$mode" != restore ]] || return 0
   [[ -d "$container_data" ]] || fail "The data folder $container_data is missing. Check that its pool or disk is mounted."
   if [[ -f .unraid/initialized ]] && container_folder_empty "$container_data"; then
     fail "The data folder $container_data is empty. Check that its pool or disk is mounted, or restore a backup."
@@ -1574,7 +1577,8 @@ container_backup_restore() {
   file=${id#*/}
   [[ ( "$kind" == data || "$kind" == copy ) && "$file" =~ $container_backup_pattern ]] || fail 'Select a backup from the list.'
   container_require_layout
-  container_check
+  # A copy can refill a data folder that is missing or empty after a lost pool. A backup in the data folder cannot.
+  if [[ "$kind" == copy ]]; then container_check restore; else container_check; fi
   container_check_config
   if [[ "$kind" == data ]]; then
     source="$container_data/backups/$file"
@@ -1587,6 +1591,12 @@ container_backup_restore() {
   fi
   [[ -f "$source" && ! -L "$source" ]] || fail "The backup $file is missing. Refresh the list, then retry."
   when=$(container_backup_local_time "$file")
+  if [[ "$kind" == copy ]] && { [[ ! -e "$container_data" && ! -L "$container_data" ]] || container_folder_empty "$container_data"; }; then
+    # fluxerd restore fills an empty folder like a new machine: it makes the database and secrets.env, then
+    # restores the backup into them. Docker does not create the folder, and Fluxer must own it, as after setup.
+    container_create_data_folder "$container_data"
+    if [[ "$container_data_created" == true ]]; then container_log "$operation_label" "Created the missing data folder $container_data."; fi
+  fi
   if container_running; then
     container_restore_was_running=true
     # The safety backup can push the chosen backup out of the newest plugin backups. Keep its file.
