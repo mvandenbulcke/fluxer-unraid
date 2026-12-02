@@ -87,13 +87,13 @@ Setup, Start, and the move check the data folder. The message names the rule:
 | The mover moves the files of the share *share* off *pool*. Choose a share that stays on that device, such as appdata. | The mover would move the database while Fluxer runs. Use a share that stays on the pool, or change the mover setting of that share in **Shares**. |
 | The folder *path* already has files. Choose a new or empty folder. | Setup and the move need a new or empty folder. Choose another folder, or empty this one. |
 | The data folder cannot be inside the Fluxer folders *folder* or *folder*. Choose another folder. Also: The data folder cannot be inside the data folder of the old containers, *folder*. Choose another folder. | Choose a folder outside `/mnt/user/appdata/fluxer-container`, `/mnt/user/appdata/fluxer`, and the classic `data` folder. |
-| The data folder *path* is missing. Check that its pool or disk is mounted. Also: The data folder is missing. Check that its pool or disk is mounted. | Start the array and check the pool in **Main**. |
+| The data folder *path* is missing. Check that its pool or disk is mounted. Also: The data folder is missing. Check that its pool or disk is mounted. | Start the array and check the pool in **Main**. If the pool was lost, see below. |
 | The data folder *path* is empty. Check that its pool or disk is mounted, or restore a backup. | See below. |
 
 Start refuses an empty data folder after Fluxer was healthy once, because a pool that is not mounted can look empty. First check in **Main** that the pool is mounted, and that `FLUXER_DATA_FOLDER` in `/mnt/user/appdata/fluxer-container/.env` names the right folder. If the pool was lost, restore a copy of a backup:
 
 1. Create the pool again in **Main** with the same name, and start the array.
-2. If `/mnt/user/appdata/fluxer-container` was on that pool too, it is gone as well. Set up Fluxer again in **Settings > Fluxer** with the same domain and data folder, and save the Cloudflare Tunnel token. Enter the copy folder under **Backups** and select **Save backup settings**.
+2. If `/mnt/user/appdata/fluxer-container` was on that pool too, it is gone as well. Set up Fluxer again in **Settings > Fluxer** with the same domain and data folder, and save the Cloudflare Tunnel token. Enter the copy folder under **Backups** and select **Save backup settings**. The backups do not hold `fluxer.env`, so add the settings that you had changed there again, such as the email settings.
 3. Under **Backups**, select **Restore** next to the newest backup in the copy folder, and confirm.
 
 A restore from the copy folder creates a missing data folder, gives it to the Fluxer user with mode 700, and fills it from the backup, with the passwords and keys. Fluxer then starts. The data folder must still follow the rules in [Choose the data folder](installation.md#choose-the-data-folder), so the pool must be mounted. The backups in the data folder were lost with the pool. If your only backup is elsewhere, put it in the copy folder first and keep its file name.
@@ -187,7 +187,7 @@ Read the result line under the buttons, or the status on the classic upgrade or 
 For the single container:
 
 - **Image downloads fail.** Check the internet connection and free space in the Docker storage location. Retry later. Fluxer keeps running while the upgrade downloads images.
-- **Fluxer does not become healthy after an upgrade.** The plugin goes back to the previous release by itself. Read the `Upgrade:` lines and `docker logs --tail 200 fluxer`. Then retry with **Upgrade Fluxer**.
+- **Fluxer does not become healthy after an upgrade.** The plugin goes back to the previous release by itself. Read the `Upgrade:` lines in `/var/log/fluxer-unraid.log`. After "The last lines of the log of Fluxer *release* follow.", they hold the end of the log of the new release, which Docker deleted when the plugin went back. Then retry with **Upgrade Fluxer**.
 - **A backup fails for lack of space.** Free space in the data folder, or keep fewer scheduled backups. Each backup holds the uploads.
 - **The backup copy fails.** Check that the copy folder is on a mounted disk with free space, and that only root can write to it.
 - **A restore fails.** The plugin restores its safety backup and starts Fluxer again. A backup from a newer release cannot be restored. Upgrade first.
@@ -260,7 +260,7 @@ The message ends with what runs now and what was left behind:
 | Text | What to do |
 | --- | --- |
 | Fluxer runs in the old containers again. Also: Fluxer still runs in the old containers., The old containers stay stopped, as before the move. | Nothing. Keep the Cloudflare route on HTTPS `traefik:443`. |
-| The old containers did not start again. Check them in the Docker tab, then select Start Fluxer. | Select **Start Fluxer**. Read the logs of the services that do not start. |
+| The old containers did not start again. Check them in the Docker tab, then select Start Fluxer. | Select **Start Fluxer**. Read the logs of the services that do not start. If the `Move:` lines say that other users can change the project folder, run the command in that line first. |
 | The new data is now in *folder*. Delete that folder when you no longer need it. | Delete the folder after you checked the cause in the log. |
 | The data folder *folder* could not be renamed. Empty it before you retry the move. | Move its contents away, then check the move again. |
 | The new containers could not be removed. Remove fluxer and fluxer-cloudflared in the Docker tab. | Remove both containers in the **Docker** tab before you retry. |
@@ -273,6 +273,7 @@ The message ends with what runs now and what was left behind:
 | Start Fluxer in the single container and wait until it is healthy, then finish the move. | Select **Start Fluxer**, wait for `fluxer: Up ... (healthy)`, then finish. |
 | Cannot list the Docker volumes of the old containers. Also: Docker Compose could not remove the old containers., Cannot rename /mnt/user/appdata/fluxer/.env to .env.moved. | Check that Docker runs. Read the `Finish move:` lines in the log, then retry. |
 | The old settings file /mnt/user/appdata/fluxer/.env is missing, so the old containers cannot start. | Undo needs the classic `.env`. Restore it from the backup that the move made in `fluxer-upgrades`. |
+| Other users can read or change files in the Fluxer project folder. Fix the permissions in the Unraid terminal with this command, then retry: *command* Also: The Fluxer project folder contains a symbolic link: *path*. Replace the link with the file or folder it points to, then retry., The Fluxer project folder /mnt/user/appdata/fluxer must be a folder, not a symbolic link. | Undo checks the old project folder as **Start Fluxer** does, and stops before it changes anything. Run the command, then select **Undo the move** again. See [Project folder permissions](#project-folder-permissions). |
 | Docker Compose could not stop Fluxer in the single container. Also: Docker Compose could not stop the old containers. | Stop the containers in the **Docker** tab, then retry. |
 | The old containers did not start within 10 minutes. Check them in the Docker tab, then select Start Fluxer. | The undo is recorded, and the old containers are the active layout. Select **Start Fluxer**. |
 | The data folder *folder* still holds the data of the single container. Empty it before you move Fluxer again. | Move its contents away before a new move. |
@@ -299,7 +300,7 @@ When Fluxer goes offline at the same time each night, check CA **Docker Auto Upd
 
 ## Calls have no audio or video
 
-Check TCP 7881 and UDP 7882 forwarding to the saved NAS LAN address. Keep each external and internal port the same. Test from a separate internet connection.
+Check TCP 7881 and UDP 7882 forwarding to the saved NAS LAN address. Keep each external and internal port the same. Test from a separate internet connection. After a move from old containers with other voice ports, the single container still uses 7881 and 7882. Change the router forwards, or see [Settings that the move copies](moving.md#settings-that-the-move-copies).
 
 LiveKit finds the public address through STUN only when it starts. After the WAN address changes, or after a start without internet access, calls connect but carry no media. The containers still report healthy. Restart Fluxer: select **Stop Fluxer**, then **Start Fluxer**. For a classic install, you can restart LiveKit alone in the Unraid terminal:
 
@@ -342,7 +343,8 @@ These tables list the messages that the plugin shows in Settings or writes to `/
 | The token folder is not available. Also: The token file could not be saved., The token change could not be saved. | Check that the array runs and that the `secrets` folder in `/mnt/user/appdata/fluxer-container`, or `/mnt/user/appdata/fluxer` for a classic install, is a folder on a pool with free space. |
 | Operation in progress. Refresh the status before you save tokens. Also: Another Fluxer operation is in progress. Wait for it to finish. | Wait until the running action finishes, then try again. |
 | Follow the recovery steps before you save tokens. Also: Follow the recovery steps before you save setup. | Classic installs: finish the recovery first. See the [recovery guide](manual-deployment.md#recover-from-an-upgrade). |
-| Start Fluxer before you show the setup token. Also: Fluxer did not return a setup token. Check that Fluxer is healthy, then retry. | Select **Start Fluxer** and wait for `fluxer: Up ... (healthy)`. The single container prints the token with `docker exec fluxer fluxerd setup-token`. |
+| Start Fluxer before you show the setup token. Also: Fluxer did not return a setup token. Check that Fluxer is healthy, then retry., Cannot read the setup token. | Select **Start Fluxer** and wait for `fluxer: Up ... (healthy)`. The single container prints the token with `docker exec fluxer fluxerd setup-token`. |
+| The admin account exists, so the setup token no longer works. Sign in with that account. | Fluxer gives a setup token only until the first admin account exists. A moved instance and a restored backup already have one. Sign in with that account. If nobody can sign in as an admin, follow [Fluxer's admin account steps](https://docs.fluxer.com/operator/docker/#admin-accounts). |
 | The setup token is not available. Also: The Fluxer settings have no setup token., Configure Fluxer before you show the setup token. | For a classic install, the token is `FLUXER_SETUP_TOKEN` in `/mnt/user/appdata/fluxer/.env`. For the single container, start Fluxer first. |
 
 ### Start, Stop, and automatic start
@@ -389,10 +391,10 @@ These tables list the messages that the plugin shows in Settings or writes to `/
 
 | Message | What to do |
 | --- | --- |
-| The data folder needs at least 2 GiB of free space for the upgrade. Only *N* GiB is free. Free up space, then retry. Also: Cannot check the free space in the data folder. | Free space on the pool of the data folder. Delete old backups, or keep fewer. |
+| The data folder needs at least *N* GiB of free space for the upgrade. Only *M* GiB is free. Free up space, then retry. Also: Cannot check the free space in the data folder., Cannot measure the database in the data folder. | The upgrade needs 2 GiB plus about 2.2 times the size of the `postgres` folder in the data folder, because Fluxer backs up its database there before the new release starts. Free space on the pool of the data folder. Delete old backups, or keep fewer. |
 | Cannot download Fluxer *release*. Check the network connection, then retry. Also: Cannot download the new cloudflared image. Check the network connection, then retry. | Check the internet connection and the Docker storage space. Fluxer keeps running. |
 | Fluxer *release* did not become healthy. Also: Docker Compose could not start Fluxer *release*. | The plugin went back to the previous release. Read the rest of the message and the log. |
-| Fluxer *release* runs again. The database was not restored. | The previous release runs on the same data. Read `docker logs --tail 200 fluxer` from the log, then retry later. |
+| Fluxer *release* runs again. The database was not restored. | The previous release runs on the same data. Read the last lines of the log of the new release in `/var/log/fluxer-unraid.log`, then retry later. |
 | Fluxer *release* runs again. The database was restored from the backup before the upgrade, *file*. | The previous release runs with the database from before the upgrade. Messages from the failed upgrade attempt are gone. |
 | Fluxer *release* did not become healthy after going back. The database was not restored. See /var/log/fluxer-unraid.log. Also: Fluxer *release* did not become healthy, and the restore of the backup before the upgrade, *file*, failed. See /var/log/fluxer-unraid.log. | Read the log. Restore the newest backup under **Backups**. Report the problem with a redacted log excerpt. |
 | Cannot put back the settings of Fluxer *release*. Check .env.previous in /mnt/user/appdata/fluxer-container. | Stop Fluxer, copy `.env.previous` over `.env` in that folder, and start Fluxer. |
@@ -401,6 +403,7 @@ These tables list the messages that the plugin shows in Settings or writes to `/
 | Cannot read the installed Fluxer release in .env. Also: Cannot read the NAS LAN address in .env., Cannot keep a copy of the current settings., Cannot save the new release in .env. | Check `/mnt/user/appdata/fluxer-container/.env`. It needs `FLUXER_RELEASE` and `FLUXER_NAS_IP`. Check the free space on the `appdata` pool. |
 | Fluxer stopped while the scheduled upgrade downloaded the images. | Select **Start Fluxer**. The next scheduled check does not retry this release. Use **Upgrade Fluxer**. |
 | Select a valid bundled Fluxer release. Also: The request ID is invalid. | Reload the page and retry. |
+| Another Fluxer operation is in progress. Wait for it to finish. Also: Upgrade: Refused. Another Fluxer operation is in progress. Wait for it to finish., the same `Refused.` line with `Restore:`, `Backup:`, `Move:`, `Finish move:`, or `Undo move:` | Another action ran, so this one did not start and changed nothing. Wait until the status no longer says "Operation in progress.", then select the button again. |
 
 ### Single container backups and restore
 

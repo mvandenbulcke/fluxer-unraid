@@ -19,12 +19,12 @@ New installs now run Fluxer in its official single container. Classic installs, 
 - The plugin writes `compose.yaml`, `.env`, `fluxer.env`, and the token file in `/mnt/user/appdata/fluxer-container`, and runs the containers `fluxer` and `fluxer-cloudflared`. The tunnel route is HTTP `fluxer:8080`. The call ports bind to the NAS LAN address.
 - The data folder must be on a pool or an array disk with XFS, Btrfs, ZFS, or ext4. Setup refuses `/mnt/user`, `/mnt/user0`, Unassigned Devices, remote shares, symbolic links, and a share whose mover moves the files off the device. It suggests `appdata/fluxer-data` on each mounted pool, and gives the folder to the Fluxer user with mode 700.
 - Start refuses an empty data folder after Fluxer was healthy once, because a pool that is not mounted can look empty. A restore from the copy folder still works then. After a lost pool, it also creates the missing data folder for the Fluxer user.
-- **Show setup token** reads the token from the running container.
+- **Show setup token** reads the token from the running container. After the first admin account exists, as on a moved or restored instance, it says "The admin account exists, so the setup token no longer works. Sign in with that account."
 - `compose.override.yaml` and `fluxer.env` are yours to change. When a plugin update changes `compose.yaml`, Start and upgrades install the new file with one log line. They keep your copy as `compose.yaml.replaced` only when you changed the file. The plugin knows its own file by the SHA256 in `.unraid/compose.yaml.sha256`.
 
 **Upgrades and backups for the single container**
 
-- **Upgrade Fluxer** downloads the bundled release while Fluxer runs, then starts it and waits up to 20 minutes. When the new release does not become healthy, the plugin goes back to the previous release. When Fluxer's log asks for it, it also restores the backup that Fluxer made before the upgrade.
+- **Upgrade Fluxer** needs 2 GiB plus about 2.2 times the size of the database free in the data folder, for the backup that Fluxer makes before a newer release starts, and names the GiB it needs. It downloads the bundled release while Fluxer runs, then starts it and waits up to 20 minutes. When the new release does not become healthy, the plugin goes back to the previous release. When Fluxer's log asks for it, it also restores the backup that Fluxer made before the upgrade.
 - Automatic upgrades run at 04:00 NAS time when Fluxer runs and the bundled release is newer. They do not retry a release that failed.
 - A plugin update that pins a newer cloudflared image reaches existing installs at the next Start. Start sets `CLOUDFLARED_IMAGE` in `.env`, logs one line, and Docker Compose creates `fluxer-cloudflared` again. **Upgrade Fluxer** logs the change too.
 - **Backups** sets Fluxer's own schedule: daily, weekly, or off, and how many backups to keep. The default is daily at 03:00 UTC, keeping 7.
@@ -35,17 +35,19 @@ New installs now run Fluxer in its official single container. Classic installs, 
 **Move from the classic layout**
 
 - **Check the move** lists what stops the move, the space it needs, and the settings it copies to `fluxer.env` or leaves out. It changes nothing.
+- The move leaves out `FLUXER_LIVEKIT_TCP_PORT` and `FLUXER_LIVEKIT_UDP_PORT` when they differ from 7881 and 7882, the voice ports that the single container publishes. The check then says to forward 7881 and 7882, or how to keep the old ports.
 - **Move Fluxer** downloads and checks the new release while the old containers run. It then stops them, saves a complete backup in `fluxer-upgrades`, copies the data with `fluxerd import`, restores it in the single container, and starts Fluxer. A failed step removes the new containers, puts the new data folder aside, and starts the old containers again.
 - **Finish the move** removes the old containers and their images, and renames the old `.env` to `.env.moved`. The old files stay until you delete them.
-- **Undo the move** starts the old containers again, before you finish or after a move that a reboot stopped.
+- **Undo the move** starts the old containers again, before you finish or after a move that a reboot stopped. Like Start, it first refuses an old project folder that other users can change, and shows the command that fixes it. A failed move starts the old containers again only when other users cannot change that folder.
 - You change the Cloudflare route from HTTPS `traefik:443` to HTTP `fluxer:8080` yourself. Search starts empty after the move, so reindex it once in the admin panel.
 
 **Settings page**
 
 - Show the sections of the current layout: setup, the classic containers with the move, the move while it runs, the review after it, an interrupted move, or the single container.
 - Show the installed and bundled release, the data folder, the backups, the tunnel route values, and notes for an array disk, a local `compose.override.yaml`, and changed settings that need a restart.
-- Write dated `Upgrade:`, `Restore:`, `Backup:`, `Backup copy:`, `Move:`, `Finish move:`, and `Undo move:` lines to `/var/log/fluxer-unraid.log`. Send an Unraid alert when an upgrade, backup, backup copy, restore, move, finish, or undo fails, also when you started it.
+- Write dated `Upgrade:`, `Restore:`, `Backup:`, `Backup copy:`, `Move:`, `Finish move:`, and `Undo move:` lines to `/var/log/fluxer-unraid.log`. After a failed upgrade, or a move that fails while Fluxer starts, also write the last 200 lines of the `fluxer` container log, which Docker deletes when the plugin goes back. Send an Unraid alert when an upgrade, backup, backup copy, restore, move, finish, or undo fails, also when you started it.
 - Read the controller's answer from standard output only, so a long backup list or a warning no longer breaks a reply.
+- When another operation runs, an upgrade, restore, backup, or move step that you start does not run. Settings shows that reason next to its button, and the log gets a `Refused.` line.
 
 **Classic installs**
 

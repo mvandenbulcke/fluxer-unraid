@@ -124,6 +124,8 @@ An outbound VPN can change the address that LiveKit announces. Read the [VPN gui
 4. Enter the setup token in Fluxer's setup wizard.
 5. Complete the instance setup and create the first administrator account.
 
+After the first admin account exists, **Show setup token** says "The admin account exists, so the setup token no longer works. Sign in with that account." A moved instance and a restored backup already have an admin account.
+
 Enter the new account password directly in Fluxer. Keep the setup token private. A username sign-in method can avoid the need for an email server. Self-hosting requires no Operator Pass license key. See [Fluxer's self-hosting guide](https://fluxer.com/selfhost).
 
 Test text chat with a second account. Test voice and video from a separate internet connection as well as the LAN.
@@ -224,10 +226,13 @@ The plugin writes to `/var/log/fluxer-unraid.log`. Only root can read it. Unraid
 
 - Start, Stop, and automatic start results, such as `Start: Started.` or `Automatic start: Failed.` with the reason.
 - The steps and results of upgrades, restores, backups, and the move, with the labels `Upgrade:`, `Scheduled upgrade:`, `Restore:`, `Backup:`, `Backup copy:`, `Move:`, `Finish move:`, and `Undo move:`. Each operation writes `Started.`, its steps, and then `Completed.` or `Failed.` with the reason.
+- The last 200 lines of the log of the `fluxer` container after a failed upgrade, or after a move that fails while Fluxer starts in the single container. A line such as `Upgrade: The last lines of the log of Fluxer *release* follow.` comes first. Docker deletes that container log when the plugin goes back, and it says why Fluxer did not start.
 - The output of Docker Compose and `fluxerd`. The plugin replaces the values of settings whose names contain words such as `SECRET`, `PASSWORD`, `TOKEN`, or `KEY`, and the Cloudflare token, with `[hidden]`. Still check a log excerpt before you share it.
 - Classic installs also log backup cleanup, such as `Backup retention: Removed` with the backup name, and certificate warnings, such as `Certificate check:` with the end date.
 
 Settings shows the last Start, Stop, or automatic start result under the buttons. The plugin keeps it in `/var/local/fluxer-unraid/action.json`, and a reboot clears it. Below it, Settings shows the last upgrade, restore, backup, or move step of the single container, such as "Backup, *time*: Backup saved: *file name*." A later Start or Stop hides a completed result. A failed result stays until the next operation.
+
+An upgrade, restore, backup, or move step does not run while another Fluxer operation runs. Settings then shows "Another Fluxer operation is in progress. Wait for it to finish." next to its button, and the log gets a line such as `Upgrade: Refused. Another Fluxer operation is in progress. Wait for it to finish.` Wait, then select the button again.
 
 Unraid sends an alert notification for these failures:
 
@@ -327,9 +332,9 @@ New installs use Fluxer `2026.1201.184727`. A plugin update can bundle a newer r
 3. After the upgrade finishes, check that the status shows `fluxer: Up ... (healthy)`.
 4. Open Fluxer and test sign-in, message delivery, uploads, and a call.
 
-The upgrade needs 2 GiB of free space in the data folder, and the checks of **Start Fluxer** must pass. It keeps the current `.env` as `.env.previous`, writes the new release into `.env`, and starts the new release. Fluxer backs up its database, passwords, and keys before it starts a newer release on older data. The plugin waits up to 20 minutes until Fluxer is healthy. After a successful upgrade, it removes the previous Fluxer image.
+The checks of **Start Fluxer** must pass. Fluxer backs up its database, passwords, and keys in the data folder before it starts a newer release on older data, and it does not start without room for that backup. So the data folder needs 2 GiB of free space plus about 2.2 times the size of the database, which is the `postgres` folder in the data folder. When space is short, the upgrade stops before it changes anything, with "The data folder needs at least *N* GiB of free space for the upgrade. Only *M* GiB is free. Free up space, then retry." The upgrade keeps the current `.env` as `.env.previous`, writes the new release into `.env`, and starts the new release. The plugin waits up to 20 minutes until Fluxer is healthy. After a successful upgrade, it removes the previous Fluxer image.
 
-If the new release does not become healthy, the plugin goes back to the previous release and waits up to 10 minutes. If the previous release cannot start on the upgraded database, the plugin restores the backup that Fluxer made before the upgrade. The message says which release runs now and whether the database was restored, such as "Fluxer *release* runs again. The database was not restored." Unraid sends an alert. Read the `Upgrade:` lines in `/var/log/fluxer-unraid.log`, correct the cause, and select **Upgrade Fluxer** again.
+If the new release does not become healthy, the plugin goes back to the previous release and waits up to 10 minutes. If the previous release cannot start on the upgraded database, the plugin restores the backup that Fluxer made before the upgrade. The message says which release runs now and whether the database was restored, such as "Fluxer *release* runs again. The database was not restored." Unraid sends an alert. Read the `Upgrade:` lines in `/var/log/fluxer-unraid.log`, correct the cause, and select **Upgrade Fluxer** again. Those lines hold the last 200 lines of the log of the new release, which say why it did not start.
 
 An upgrade never goes back to an older release. A restore keeps the installed release. See [Fluxer's upgrade guide](https://docs.fluxer.com/operator/upgrades/).
 

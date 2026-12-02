@@ -20,7 +20,7 @@ This guide moves a classic install, the old containers in `/mnt/user/appdata/flu
 | Settings | `.env` | `fluxer.env` |
 | Backups | A copy of the project at each upgrade, in `fluxer-upgrades` | Fluxer's own scheduled backups in the data folder, with an optional copy folder |
 
-The voice ports stay TCP 7881 and UDP 7882 on the same NAS LAN address. Your router forwards need no change. Search starts empty after the move, so you reindex it once in the admin panel.
+The voice ports stay TCP 7881 and UDP 7882 on the same NAS LAN address. Your router forwards need no change, unless the old containers used other voice ports. See [Settings that the move copies](#settings-that-the-move-copies). Search starts empty after the move, so you reindex it once in the admin panel.
 
 ## Before you move
 
@@ -49,7 +49,7 @@ The result shows:
 
 - "The move can start. Fluxer 2026.1124.80040 moves to Fluxer *release* in *folder*." or "Fix the problems below, then check the move again."
 - **Problems**: each problem stops the move. [Move problems](troubleshooting.md#move-problems) lists them with what to do.
-- **Notes**: the route change, the search reindex, how long Fluxer is offline, and a note for an array disk.
+- **Notes**: the route change, the search reindex, how long Fluxer is offline, a note for an array disk, and a note when the old containers use other voice ports.
 - **Space needed** and **Free space** for the data folder.
 - The settings that the move copies to `fluxer.env`, and the settings that it leaves out.
 
@@ -72,6 +72,9 @@ It leaves out, and lists, these changed settings:
 - Values with a single quote or a line break, which `fluxer.env` cannot hold.
 - Values with `$` outside single quotes. Docker Compose replaced that part with another value, so the text in `.env` is not what Fluxer used.
 - Settings that the new release no longer reads. The move finds these after it downloads the new image.
+- `FLUXER_LIVEKIT_TCP_PORT` and `FLUXER_LIVEKIT_UDP_PORT` when they differ from 7881 and 7882. The single container publishes TCP 7881 and UDP 7882 only, so LiveKit on other ports would get no calls.
+
+When the old containers use other voice ports, the check adds a note: "The old containers use other voice ports than 7881 and 7882. The single container uses TCP 7881 and UDP 7882, so forward these ports to the NAS in your router after the move. To keep your ports, add FLUXER_LIVEKIT_TCP_PORT and FLUXER_LIVEKIT_UDP_PORT to fluxer.env and publish the same port numbers on both sides in compose.override.yaml." Change the router forwards, or keep your ports with both settings and an override, as in [Make local changes](installation.md#make-local-changes).
 
 Add the left-out settings that you still need to `/mnt/user/appdata/fluxer-container/fluxer.env` after the move. The **Finish the move** box lists them again.
 
@@ -115,7 +118,7 @@ The tunnel itself stays the same. The `fluxer-cloudflared` container connects wi
 
 ## Check your instance
 
-1. Open Fluxer and sign in.
+1. Open Fluxer and sign in with your existing account. The moved instance has its admin accounts, so **Show setup token** says "The admin account exists, so the setup token no longer works. Sign in with that account."
 2. Check that your communities, messages, and uploads are there. Test a call.
 3. In the admin panel, open **Search Index** and select **Reindex everything**. Search shows no results until the reindex finishes.
 4. Add the settings that the move left out to `fluxer.env`, then select **Start Fluxer** to apply them.
@@ -148,6 +151,8 @@ Then delete the DNS API token in Cloudflare.
 
 Before you finish the move, you can go back to the old containers. Select **Undo the move** and confirm.
 
+Undo first checks the old project folder `/mnt/user/appdata/fluxer`, as **Start Fluxer** does. If other users can change it, Undo stops before it changes anything. The message shows the command that fixes the permissions. See [Project folder permissions](troubleshooting.md#project-folder-permissions).
+
 Undo does this:
 
 1. It stops the single container.
@@ -168,9 +173,9 @@ A move that fails puts things back by itself. It:
 
 The message starts with the step, such as "The move failed while copying the data from the old containers." It gives the reason and says what runs now, such as "Fluxer runs in the old containers again." Unraid sends the alert "Fluxer move failed".
 
-1. Read the `Move:` lines and the Docker output in `/var/log/fluxer-unraid.log`.
+1. Read the `Move:` lines and the Docker output in `/var/log/fluxer-unraid.log`. When Fluxer did not start in the single container, the log also holds the last 200 lines of its container log, after "The last lines of the log of Fluxer *release* in the single container follow."
 2. Correct the cause. [Move failures](troubleshooting.md#move-failures) lists the reasons.
-3. If the message says "The old containers did not start again.", check them in the **Docker** tab and select **Start Fluxer**.
+3. If the message says "The old containers did not start again.", check them in the **Docker** tab and select **Start Fluxer**. The plugin starts them only from a project folder that other users cannot change. If they can, the log says so with the command that fixes the permissions.
 4. Select **Check the move**, then **Move Fluxer** again.
 
 Delete the `.failed-` folder when you no longer need it. The Cloudflare route stays HTTPS `traefik:443`, because the old containers run again.
