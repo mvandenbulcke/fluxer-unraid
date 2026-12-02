@@ -65,8 +65,12 @@ class UnraidSettingsPageTests(unittest.TestCase):
         self.assertEqual(set(re.findall(r"(\w+): '[A-Z][a-z]", labels)), phases)
         self.assertNotIn("text(operation.phase) || 'Starting'", self.script)
         self.assertIn("!phase ? 'Waiting to start'", self.script)
-        self.assertIn("Object.prototype.hasOwnProperty.call(movePhases, phase) ? movePhases[phase] : text(operation.message) || 'Running'",
+        # Undo after a stopped move also shows here, and its phases stopping and starting mean other steps.
+        self.assertIn("var named = operation.operation === 'move' && Object.prototype.hasOwnProperty.call(movePhases, phase);",
                       self.script)
+        self.assertIn("named ? movePhases[phase] : text(operation.message) || 'Running'", self.script)
+        undo = re.search(r"\nmove_undo\(\) \{\n(.*?)\n\}\n", move, re.DOTALL).group(1)
+        self.assertIn("operation_set_phase stopping 'Stopping Fluxer in the single container.'", undo)
 
     def test_a_refused_start_hides_the_previous_result(self):
         # The check refuses a Start before it runs. The line below the buttons must not show an older result.

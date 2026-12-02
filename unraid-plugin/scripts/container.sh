@@ -732,9 +732,10 @@ container_setup_cleanup() {
     if [[ "$container_data_created" == true ]]; then rmdir -- "$container_setup_data" 2>/dev/null; fi
     if [[ "$container_setup_created" == true ]]; then
       cd / && rm -rf --one-file-system -- "$container_dir"
-    elif [[ "$container_setup_emptied" == true ]] && cd -- "$container_dir" 2>/dev/null &&
-      [[ ! -L "$container_dir" && "$container_dir" -ef . ]]; then
-      # The folder was empty before the setup. Leave it empty, so that the next setup can use it.
+    elif [[ "$container_setup_emptied" == true && -n "$container_setup_folder" &&
+      $(stat -c '%d:%i' . 2>/dev/null) == "$container_setup_folder" ]]; then
+      # The folder was empty before the setup. Leave it empty, so that the next setup can use it. This works
+      # in the folder that the setup entered, not at its path, which another user could fill with another folder.
       find . -mindepth 1 -maxdepth 1 -exec rm -rf --one-file-system -- {} +
     fi
   fi
@@ -746,6 +747,7 @@ container_setup() {
   local domain=$1 data=$2 nas=$3 error layout
   container_setup_created=false
   container_setup_emptied=false
+  container_setup_folder=''
   container_data_created=false
   container_setup_data=$data
   layout=$(fluxer_layout)
@@ -775,6 +777,7 @@ container_setup() {
   fi
   trap 'container_setup_cleanup "$?"' EXIT
   enter_container_dir
+  container_setup_folder=$(stat -c '%d:%i' .) || container_setup_folder=''
   container_write_project "$data" "$nas"
   container_create_data_folder "$data"
   # fluxer.env decides the layout, so it comes last.

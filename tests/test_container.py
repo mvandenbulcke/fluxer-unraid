@@ -438,6 +438,24 @@ class SetupTests(ContainerTestCase):
         self.success("setup", DOMAIN, str(self.data), NAS_IP)
         self.assertEqual(self.info()["layout"], "container")
 
+    def test_failed_setup_empties_only_the_folder_that_it_used(self):
+        # Another user puts another folder at the path of the Fluxer folder while the setup runs.
+        self.container.mkdir(parents=True)
+        moved = self.base / "appdata/moved-away"
+        chown = self.fakebin / "chown"
+        chown.write_text(
+            "#!/bin/bash\n"
+            f'if [ "$3" = "{self.data}" ]; then\n'
+            f'  mv -- "{self.container}" "{moved}" && mkdir -- "{self.container}" && echo keep > "{self.container}/keep.txt"\n'
+            "  exit 1\n"
+            "fi\n"
+            f'exec {shutil.which("chown")} "$@"\n')
+        chown.chmod(0o755)
+        self.failure("setup", DOMAIN, str(self.data), NAS_IP, message=f"Cannot give the data folder {self.data} to the Fluxer user.")
+        self.assertEqual(sorted(path.name for path in self.container.iterdir()), ["keep.txt"], "The other folder stays as it is")
+        self.assertEqual(list(moved.iterdir()), [], "The folder that the setup used is empty again")
+        self.assertFalse(self.data.exists())
+
     def test_setup_waits_for_the_lock(self):
         self.hold_lock()
         self.failure("setup", DOMAIN, str(self.data), NAS_IP, message=BUSY)

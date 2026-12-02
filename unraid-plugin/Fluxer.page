@@ -630,9 +630,11 @@ Markdown="false"
       importing: 'Copying the data from the old containers', restoring: 'Restoring the data in the single container',
       starting: 'Starting Fluxer in the single container'
     };
+    // An Undo of a stopped move also shows here. Its steps reuse some names, so it shows its own message.
     var phase = text(operation.phase);
+    var named = operation.operation === 'move' && Object.prototype.hasOwnProperty.call(movePhases, phase);
     document.getElementById('fluxer-move-phase').textContent = !phase ? 'Waiting to start'
-      : Object.prototype.hasOwnProperty.call(movePhases, phase) ? movePhases[phase] : text(operation.message) || 'Running';
+      : named ? movePhases[phase] : text(operation.message) || 'Running';
     document.getElementById('fluxer-move-started').textContent = localTime(operation.started_at);
     var progress = document.getElementById('fluxer-move-progress-message');
     if (progress.textContent !== text(operation.message)) { progress.textContent = text(operation.message); }
