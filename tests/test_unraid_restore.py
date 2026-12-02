@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import fcntl
 import json
 import os
@@ -7,6 +7,7 @@ import re
 import shutil
 import stat
 import sys
+import time
 import unittest
 
 # Lets this module run alone by path, as in python3 -m unittest tests/test_unraid_restore.py.
@@ -303,6 +304,64 @@ class UnraidRestoreTests(UnraidUpgradeFixture, unittest.TestCase):
         status = self.backups / "restore-status.json"
         self.assert_no_secrets(result.stdout, result.stderr, status, json.dumps(self.restore_info()), secrets=secrets)
         self.assertNotIn("compose echoed", status.read_text())
+
+    def set_restore_finished(self, finished):
+        status_file = self.backups / "restore-status.json"
+        status = json.loads(status_file.read_text())
+        if finished is None:
+            del status["finished_at"]
+        else:
+            status["finished_at"] = finished.strftime("%Y-%m-%dT%H:%M:%SZ")
+        status_file.write_text(json.dumps(status))
+
+    def test_completed_restore_result_clears_after_a_later_start_or_stop(self):
+        self.active_and_old_backup()
+        self.assertEqual(self.restore().returncode, 0)
+        status = json.loads((self.backups / "restore-status.json").read_text())
+        finished = datetime.strptime(status["finished_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        self.assertLess(abs(finished.timestamp() - time.time()), 60)
+        # Both results record whole seconds. Date the restore a minute earlier so the Stop is later.
+        self.set_restore_finished(finished - timedelta(minutes=1))
+        self.assertEqual(self.restore_info()["state"], "completed")
+
+        stop = self.call("stop")
+        self.assertEqual(stop.returncode, 0, stop.stderr)
+        state = self.restore_info()
+        self.assertEqual((state["state"], state["phase"]), ("ready", None))
+        self.assertEqual(state["message"], "Select a backup to restore its Fluxer release and data.")
+        self.assertTrue(state["available"])
+        # Settings still matches the result to its request.
+        self.assertEqual((state["request_id"], state["selected_id"]), (REQUEST_ID, OLDER))
+
+    def test_start_or_stop_before_the_restore_keeps_its_result(self):
+        self.active_and_old_backup()
+        for action in ("stop", "start"):
+            result = self.call(action)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.restore().returncode, 0)
+        self.assertEqual(self.restore_info()["state"], "completed")
+        # A Start that is still running has not finished yet.
+        action_file = Path(self.env["FLUXER_STATE_DIR"]) / "action.json"
+        action = json.loads(action_file.read_text())
+        later = (datetime.now(timezone.utc) + timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        action.update(state="running", finished_at=later)
+        action_file.write_text(json.dumps(action))
+        self.assertEqual(self.restore_info()["state"], "completed")
+        action.update(state="completed")
+        action_file.write_text(json.dumps(action))
+        self.assertEqual(self.restore_info()["state"], "ready")
+
+    def test_restore_result_from_an_earlier_plugin_version_uses_the_file_time(self):
+        self.active_and_old_backup()
+        self.assertEqual(self.restore().returncode, 0)
+        self.set_restore_finished(None)
+        status_file = self.backups / "restore-status.json"
+        earlier = time.time() - 60
+        os.utime(status_file, (earlier, earlier))
+        self.assertEqual(self.restore_info()["state"], "completed")
+        start = self.call("start")
+        self.assertEqual(start.returncode, 0, start.stderr)
+        self.assertEqual(self.restore_info()["state"], "ready")
 
     def test_outside_incomplete_and_missing_backups_cannot_restore(self):
         old_backup = self.active_and_old_backup()

@@ -1,7 +1,7 @@
 #!/bin/bash
 # fluxerctl sources this library after upgrade.sh, which sets upgrade_dir and the upgrade helpers.
-# From fluxerctl: project_dir, lock_file, fail (which also sets upgrade_failure), env_value,
-# check_runtime, check_project_ownership and project_real_path.
+# From fluxerctl: project_dir, lock_file, state_dir and action_status_file (the last Start or Stop result),
+# fail (which also sets upgrade_failure), env_value, check_runtime, check_project_ownership and project_real_path.
 # Unraid runs only the Linux branch of each $OSTYPE check. The other branches are untested.
 # shellcheck disable=SC2154
 
@@ -147,6 +147,30 @@ restore_preserved_records() {
   done
 }
 
+# Prints when the restore saved its result, in seconds since 1970. Status files from earlier
+# plugin versions have no finished_at. The restore writes its result last, so their file time is used.
+restore_finished_time() {
+  local stamp
+  if stamp=$(jq -er '.finished_at | strings | fromdateiso8601 | floor' <<< "$1" 2>/dev/null); then
+    printf '%s\n' "$stamp"
+    return 0
+  fi
+  restore_path_timestamp "$restore_status_file"
+}
+
+# Succeeds when a Start or Stop finished after the restore saved its result. fluxerctl saves the
+# last Start or Stop result in action.json in its state folder.
+restore_result_replaced() {
+  local finished folder=${state_dir:-/var/local/fluxer-unraid}
+  local action_file=${action_status_file:-$folder/action.json}
+  finished=$(restore_finished_time "$1") || return 1
+  [[ "$finished" =~ ^[0-9]+$ ]] || return 1
+  retention_private_directory "$folder" && retention_private_file "$action_file" || return 1
+  jq -e --argjson finished "$finished" '
+    select(type == "object" and (.action == "start" or .action == "stop" or .action == "autostart") and .state != "running") |
+    .finished_at | strings | fromdateiso8601 > $finished' "$action_file" >/dev/null 2>&1
+}
+
 restore_info() {
   local previous state phase message backups preserved rename_error marker directory available=false locked=false
   if ! command -v jq >/dev/null; then
@@ -185,6 +209,12 @@ restore_info() {
   else
     rename_error=$(restore_rename_error)
     if [[ -z "$rename_error" ]] && jq -e 'any(.[]; .available)' <<< "$backups" >/dev/null; then available=true; fi
+    if [[ "$state" == completed ]] && restore_result_replaced "$previous"; then
+      # Settings shows the later Start or Stop result. The restore card shows the backups again.
+      state=''
+      phase=''
+      message=''
+    fi
     if [[ "$state" == running ]] && upgrade_pending && [[ $(jq -r '.operation // ""' <<< "$marker") == upgrade ]]; then
       # The restore takes over the recovery marker before it changes the project.
       state=failed
@@ -236,14 +266,19 @@ restore_info() {
 }
 
 write_restore_status() {
-  local status_tmp
-  if [[ "$1" == running ]]; then restore_phase=$2; fi
+  local status_tmp finished=''
+  if [[ "$1" == running ]]; then
+    restore_phase=$2
+  else
+    finished=$(date -u '+%Y-%m-%dT%H:%M:%SZ') || finished=''
+  fi
   status_tmp=$(mktemp "$upgrade_dir/.restore-status-XXXXXX") || return 1
   if ! jq -n --arg state "$1" --arg phase "$2" --arg message "$3" --arg selected_id "$restore_id" \
-    --arg preserved "$restore_preserved" --arg request_id "$restore_request_id" '
+    --arg preserved "$restore_preserved" --arg request_id "$restore_request_id" --arg finished_at "$finished" '
     {state: $state, phase: $phase, message: $message, selected_id: $selected_id,
      preserved: ($preserved | select(length > 0) // null),
-     request_id: ($request_id | select(length > 0) // null)}' > "$status_tmp" ||
+     request_id: ($request_id | select(length > 0) // null),
+     finished_at: ($finished_at | select(length > 0) // null)}' > "$status_tmp" ||
     ! mv -f -- "$status_tmp" "$restore_status_file"; then
     rm -f -- "$status_tmp"
     return 1
