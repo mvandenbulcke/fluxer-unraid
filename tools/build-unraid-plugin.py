@@ -17,7 +17,7 @@ from pathlib import Path, PurePosixPath
 
 
 DEFAULT_REPOSITORY = "https://github.com/mvandenbulcke/fluxer-unraid"
-DEFAULT_VERSION = "2026.11.15.2"
+DEFAULT_VERSION = "2026.12.02.2"
 PLUGIN_PREFIX = PurePosixPath("usr/local/emhttp/plugins/fluxer")
 REQUIRED_BUNDLE_FILES = (
     ".env.example",

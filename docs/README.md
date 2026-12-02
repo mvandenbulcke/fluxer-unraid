@@ -40,7 +40,7 @@ The web app uses Fluxer's own account authentication. Callers need no VPN for th
 
 Beta `2026.11.03.6` passed its Settings page and 21 container health checks on Unraid 7.3.4 with Fluxer `2026.1102.205049`. Public HTTP and browser checks passed. The operator reports working voice and video. Text chat and certificate renewal through a VPN alone still need tests.
 
-The guided upgrade, restore, backup retention, and automatic upgrades from the 2026.11.15.x betas are not yet tested on Unraid. Neither are the changes under **Unreleased** in the [changelog](../CHANGELOG.md). The [test record](manual-deployment.md#checks) lists each check and its result.
+A test build of `2026.12.02.2` passed on Unraid 7.3.4 on December 2, 2026: the plugin update, Start, the guided upgrade from Fluxer `2026.1114.195738` to `2026.1124.80040`, and a restore of its backup. Backup retention, automatic upgrades, and automatic start after Docker starts are not yet tested on Unraid. The [test record](manual-deployment.md#checks) lists each check and its result.
 
 The beta was submitted to Community Applications on November 3, 2026. This repository records no Apps approval.
 

@@ -29,7 +29,7 @@ You need a Cloudflare-managed hostname and a public WAN address for direct calls
 
 Beta `2026.11.03.6` passed its Settings page and container health checks on Unraid 7.3.4 with Fluxer `2026.1102.205049`. Public web checks passed, and the operator reports working voice and video. Text chat and certificate renewal through a VPN alone still need tests.
 
-The guided upgrade, restore, backup retention, and automatic upgrades from the 2026.11.15.x betas are not yet tested on Unraid. Neither are the changes listed under **Unreleased** in the [changelog](CHANGELOG.md). The [test record](docs/manual-deployment.md#checks) lists each check and its result.
+A test build of `2026.12.02.2` passed on Unraid 7.3.4 on December 2, 2026: the plugin update, Start, the guided upgrade from Fluxer `2026.1114.195738` to `2026.1124.80040`, and a restore of its backup. Backup retention, automatic upgrades, and automatic start after Docker starts are not yet tested on Unraid. The [test record](docs/manual-deployment.md#checks) lists each check and its result.
 
 ## Upgrades, backups, and restore
 
