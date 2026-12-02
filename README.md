@@ -37,7 +37,7 @@ Beta `2026.11.03.6` passed its Settings page and container health checks on Unra
 
 A test build of `2026.12.02.2` passed on Unraid 7.3.4 on December 2, 2026: the plugin update, Start, the guided upgrade from Fluxer `2026.1114.195738` to `2026.1124.80040`, and a restore of its backup. Backup retention, automatic upgrades, and automatic start after Docker starts are not yet tested on Unraid.
 
-The single container and the move are not yet tested on Unraid. Automated tests with a simulated Docker cover them. The [test record](docs/manual-deployment.md#checks) lists each check and its result.
+The move from a classic install, **Finish the move**, and **Back up now** in the single container passed on Unraid 7.3.4 on December 2, 2026. A new single container install, upgrades, restores, and **Undo the move** are not yet tested on Unraid. Automated tests with a simulated Docker cover them. The [test record](docs/manual-deployment.md#checks) lists each check and its result.
 
 ## Upgrades, backups, and restore
 

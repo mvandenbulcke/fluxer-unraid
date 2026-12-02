@@ -6,7 +6,7 @@ Each version has an exact heading for the package builder. Release notes separat
 
 ## Unreleased
 
-New installs now run Fluxer in its official single container. Classic installs, the old set of containers in `/mnt/user/appdata/fluxer`, keep working, and **Settings > Fluxer** offers a guided move that can be undone until you finish it. The single container and the move are not yet tested on Unraid. Automated tests with a simulated Docker cover them.
+New installs now run Fluxer in its official single container. Classic installs, the old set of containers in `/mnt/user/appdata/fluxer`, keep working, and **Settings > Fluxer** offers a guided move that can be undone until you finish it. A test build passed the move from Fluxer `2026.1124.80040` on Unraid 7.3.4 on December 2, 2026: **Check the move**, **Move Fluxer** in 68 seconds with about one minute offline, the Cloudflare route change, **Finish the move**, and **Back up now**. A new single container install, upgrades, restores, and **Undo the move** are not yet tested on Unraid. Automated tests with a simulated Docker cover them.
 
 **Fluxer release**
 

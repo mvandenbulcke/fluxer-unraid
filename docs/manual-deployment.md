@@ -230,16 +230,21 @@ Local checks cover the upstream archive checksum, script syntax, secret creation
 | Backup retention and the daily cleanup | Not yet tested on Unraid |
 | Automatic upgrades and the daily upgrade check | Not yet tested on Unraid |
 | Daily certificate check and alert | Not yet tested on Unraid |
-| Single container setup, Start, Stop, and automatic start with Fluxer `2026.1201.184727` | Not yet tested on Unraid |
-| Single container upgrade, scheduled backups, **Back up now**, backup copies, and restore | Not yet tested on Unraid |
-| Move from a classic install, **Finish the move**, and **Undo the move** | Not yet tested on Unraid |
+| Move from a classic install with **Check the move** and **Move Fluxer** | Passed on December 2, 2026, with a test build of the next release on Unraid 7.3.4. It moved Fluxer `2026.1124.80040` to `2026.1201.184727` in 68 seconds, with about one minute offline, onto a ZFS pool. It copied one changed setting. The messages, users, and communities were all there. |
+| Cloudflare route change to `http://fluxer:8080` and public checks | Passed on December 2, 2026. `/.well-known/fluxer`, `/_ready`, `/`, and `/api/v1/_health` returned HTTP 200. |
+| **Finish the move** | Passed on December 2, 2026. It removed the 23 old containers, their Docker volume records, the three old networks, and the old images, and kept the old data folder. |
+| **Back up now** in the single container | Passed on December 2, 2026, in 10 seconds with a short maintenance page. |
+| Search reindex after the move | **Reindex everything** fails in Fluxer `2026.1201.184727` with "Meilisearch adapter not initialised". A threads reindex on a community's page first works around it. See [Check your instance](moving.md#check-your-instance). |
+| **Undo the move** | Not yet tested on Unraid |
+| Single container setup on a new install, Stop, and automatic start | Not yet tested on Unraid |
+| Single container upgrade, scheduled backups, backup copies, and restore | Not yet tested on Unraid |
 
 The public HTTPS setup wizard loads. These public checks passed. On December 2, 2026, the first three also returned HTTP 200 after each Start, upgrade, and restore.
 
 | Check | Observed result |
 | --- | --- |
 | `/.well-known/fluxer` | HTTP 200 |
-| `/api/_health` | HTTP 200 |
+| `/api/_health` | HTTP 200 with the classic containers. The single container serves it at `/api/v1/_health` and returns 404 here. |
 | `/_ready` | HTTP 200 |
 | `/gateway` WebSocket | HTTP 101, then opcode 10 Hello with a 41250 ms heartbeat interval |
 

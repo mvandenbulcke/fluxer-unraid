@@ -122,7 +122,10 @@ The tunnel itself stays the same. The `fluxer-cloudflared` container connects wi
 
 1. Open Fluxer and sign in with your existing account. The moved instance has its admin accounts, so **Show setup token** says "The admin account exists, so the setup token no longer works. Sign in with that account."
 2. Check that your communities, messages, and uploads are there. Test a call.
-3. In the admin panel, open **Search Index** and select **Reindex everything**. Search shows no results until the reindex finishes.
+3. Rebuild search. Search shows no results until the reindex finishes.
+   1. In the admin panel, open **Guilds**, open one of your communities, and reindex its threads. In Fluxer `2026.1201.184727`, **Reindex everything** fails with "Meilisearch adapter not initialised" in the Fluxer log until a threads reindex has run once.
+   2. Open **Search Index** and select **Reindex everything**.
+   3. Search for a message you know. If it is missing, select **Reindex Channel Messages** on each community's page.
 4. Add the settings that the move left out to `fluxer.env`, then select **Start Fluxer** to apply them.
 5. Check the backup settings under **Backups**, and set a copy folder on another disk. See [Storage and backups](installation.md#storage-and-backups).
 
