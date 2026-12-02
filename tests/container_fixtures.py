@@ -9,6 +9,10 @@ fill in classic_compose() for the classic project. It keeps its state in one JSO
 "scenario" dict that tests change to make commands fail or report other results. Every call is also
 appended to FAKE_DOCKER_LOG as {"args": [...], "cwd": "...", "stdin": bytes or null}.
 
+A fluxer container that starts a newer release on data of an older one first backs up the database, like
+fluxerd: it needs 2.2 times the size of <data>/postgres free (the df shims set the free space). Without it,
+fluxerd exits, Docker restarts the container again and again, and the log says why.
+
 Scenario keys (all optional):
   docker_stopped           docker version fails, as when Docker is stopped
   compose_version          the Compose version (default 2.40.0)
@@ -25,8 +29,13 @@ Scenario keys (all optional):
   restore_fail             [archive file name or "-", ...] that compose run restore cannot restore
   exec_restore_fail        docker exec fluxer fluxerd restore exits 1
   image_rm_fail            docker image rm exits 1
-  logs                     {container name: text} for docker logs
+  logs                     {container name: text} for docker logs, in place of the log of the container
+  image_logs               {image: text} that a new container of that image logs. Docker deletes the log of a
+                           container that it removes or recreates.
   setup_token              the output of fluxerd setup-token
+  setup_progress           "admin" or "done": fluxerd setup-token refuses, as after the first admin exists. A
+                           successful restore also makes the admin exist, as the restored data has one.
+  grow_database_at_pull    a size in bytes that <data>/postgres grows to during docker pull, while Fluxer runs
   foreign                  [{name, project, working_dir}] containers of another project
 
 Scenario keys of the classic project and the move (MoveFixture sets up the classic project):
@@ -271,6 +280,8 @@ class FakeDocker:
             if health == "unhealthy":
                 return "Up 6 minutes (unhealthy)"
             return "Up 2 minutes"
+        if container["status"] == "restarting":
+            return f"Restarting ({container.get('exit_code', 1)}) 5 seconds ago"
         return f"Exited ({container.get('exit_code', 0)}) 1 minute ago"
 
     def render(self, template, container):
@@ -392,10 +403,12 @@ class FakeDocker:
 
     def cmd_logs(self, args):
         name = args[-1]
-        if self.find(name) is None:
+        container = self.find(name)
+        if container is None:
             self.err(f"Error: No such container: {name}")
             return 1
-        self.out(self.scenario.get("logs", {}).get(name, ""))
+        logs = self.scenario.get("logs", {})
+        self.out(logs[name] if name in logs else container.get("log", ""))
         return 0
 
     def cmd_pull(self, args):
@@ -409,6 +422,11 @@ class FakeDocker:
             self.state["images"].append(image)
         if self.scenario.get("stop_after_pull") and "fluxer" in self.state["containers"]:
             self.state["containers"]["fluxer"]["status"] = "exited"
+        if self.scenario.get("grow_database_at_pull") and "fluxer" in self.state["containers"]:
+            grown = Path(self.state["containers"]["fluxer"]["data_folder"]) / "postgres/base/grown"
+            grown.parent.mkdir(parents=True, exist_ok=True)
+            with open(grown, "ab") as stream:
+                stream.truncate(self.scenario["grow_database_at_pull"])
         self.out(f"Status: Downloaded newer image for {image}")
         return 0
 
@@ -468,9 +486,22 @@ class FakeDocker:
                 self.err(f"fluxerd restore: cannot restore {archive}")
                 return 1
             container["health"] = self.scenario.get("health_after_restore", "healthy")
+            self.admin_made(container["data_folder"])
             self.out(f"restored the backup of {container.get('domain', DOMAIN)}")
             return 0
         if command == ["setup-token"]:
+            progress = self.scenario.get("setup_progress")
+            if progress is None and container["data_folder"] in self.state.get("admin_made", []):
+                progress = "admin"
+            # fluxerd asks its API how far the setup is. After the first admin exists, the token no longer works.
+            if progress == "admin":
+                self.err("fluxerd setup-token: the admin account exists, so the setup token no longer works. "
+                         "Sign in with that account to finish setup")
+                return 1
+            if progress == "done":
+                self.err("fluxerd setup-token: setup is finished, so the setup token no longer works. "
+                         "Sign in with the admin account")
+                return 1
             self.out(self.scenario.get("setup_token", SETUP_TOKEN + "\nUse it once to create the first admin."))
             return 0
         if command == ["health"]:
@@ -676,8 +707,9 @@ class FakeDocker:
         if existing and existing["status"] == "running" and existing["image"] == image and not force:
             return 0
         fluxer_env = read_env(project_dir / "fluxer.env")
+        kept = existing and existing["image"] == image and not force
         container = {
-            "id": existing["id"] if existing and existing["image"] == image and not force else self.new_id(),
+            "id": existing["id"] if kept else self.new_id(),
             "name": name, "project": CONTAINER_PROJECT, "service": service, "working_dir": str(project_dir),
             "config_files": str(project_dir / "compose.yaml"), "image": image, "status": "running",
             "exit_code": 0, "health": None, "started_at": now_iso(),
@@ -685,9 +717,16 @@ class FakeDocker:
             "data_folder": values["FLUXER_DATA_FOLDER"], "domain": fluxer_env.get("FLUXER_DOMAIN", DOMAIN),
             "release": values.get("FLUXER_RELEASE"),
         }
+        # Docker keeps the log of a container that it starts again, and deletes it with a recreated one.
+        container["log"] = (existing.get("log", "") if kept else "") + self.scenario.get("image_logs", {}).get(image, "")
         if service == "fluxer":
             health = self.scenario.get("health", {}).get(image, "healthy")
-            if health == "exited":
+            refusal = self.pre_upgrade_backup(values)
+            if refusal:
+                # fluxerd exits 1, and restart: unless-stopped starts it again and again.
+                container.update(status="restarting", exit_code=1, health="starting")
+                container["log"] += refusal
+            elif health == "exited":
                 container["status"] = "exited"
                 container["exit_code"] = 1
             else:
@@ -697,6 +736,30 @@ class FakeDocker:
         self.state["containers"][name] = container
         self.event("start", container=name, image=image)
         return 0
+
+    def admin_made(self, data_folder):
+        made = self.state.setdefault("admin_made", [])
+        if data_folder not in made:
+            made.append(data_folder)
+
+    def pre_upgrade_backup(self, values):
+        """Like fluxerd before a newer release runs on older data: back up the database or refuse to start.
+        Returns the log text of a refusal, or "" when Fluxer starts."""
+        data, release = values["FLUXER_DATA_FOLDER"], values.get("FLUXER_RELEASE")
+        stamps = self.state.setdefault("stamps", {})
+        stamped = stamps.get(data)
+        if not release or (stamped and release_key(release) <= release_key(stamped)):
+            return ""
+        if stamped:
+            postgres = Path(data) / "postgres"
+            database = sum(path.stat().st_size for path in postgres.rglob("*") if path.is_file() and not path.is_symlink())
+            need = database * 2 * 110 // 100
+            free = fake_free_bytes(Path(data) / "backups")
+            if need > free:
+                return (f"[error] the backup before the upgrade from Fluxer {stamped} to {release} failed, so Fluxer did "
+                        f"not start: backup: /var/lib/fluxer/backups has {free} bytes free and the backup needs about {need}\n")
+        stamps[data] = release
+        return ""
 
     def container_compose(self, project_dir, files, command, args):
         values, missing = self.container_env(project_dir)
@@ -792,6 +855,7 @@ class FakeDocker:
             if (Path(archive).name if archive != "-" else "-") in self.scenario.get("restore_fail", []):
                 self.err("fluxerd restore: the backup comes from a newer release")
                 return 1
+            self.admin_made(values["FLUXER_DATA_FOLDER"])
             self.out(f"restored the backup of {read_env(project_dir / 'fluxer.env').get('FLUXER_DOMAIN', DOMAIN)}")
             return 0
         if command == ["check-config"]:
@@ -868,6 +932,22 @@ class FakeDocker:
         self.out("import: done")
         self.out(self.scenario.get("import_output", f"/var/lib/fluxer/backups/{name}"))
         return 0
+
+
+def release_key(release):
+    return tuple(int(part) for part in release.split("."))
+
+
+def fake_free_bytes(path):
+    """The free space that the df shims report for a path."""
+    path, env = str(path), os.environ
+    if env.get("FAKE_LOW_PATH") and env["FAKE_LOW_PATH"] in path:
+        return int(env.get("FAKE_LOW_KIB") or 0) * 1024
+    if env.get("FAKE_FREE_KIB") and env.get("FAKE_FREE_PATH", "/") in path:
+        return int(env["FAKE_FREE_KIB"]) * 1024
+    while not os.path.exists(path):
+        path = os.path.dirname(path)
+    return shutil.disk_usage(path).free
 
 
 def fake_docker_main(args):

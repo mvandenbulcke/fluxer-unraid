@@ -147,6 +147,32 @@ class MoveCheckTests(MoveTestCase):
         self.assertEqual((check["copied_settings"], check["left_out_settings"]), ([], []))
         self.assertNotIn("Some settings are not copied.", " ".join(check["notes"]))
 
+    def test_other_voice_ports_are_left_out_with_a_note(self):
+        # compose.yaml publishes 7881 and 7882, so LiveKit must listen there.
+        self.set_classic_env("FLUXER_LIVEKIT_TCP_PORT", "7891")
+        self.set_classic_env("FLUXER_LIVEKIT_UDP_PORT", "7892")
+        check = self.move_check()
+        self.assertTrue(check["ready"], check["problems"])
+        self.assertEqual(check["copied_settings"], CHECK_COPIED)
+        self.assertEqual(check["left_out_settings"], CHECK_LEFT_OUT + ["FLUXER_LIVEKIT_TCP_PORT", "FLUXER_LIVEKIT_UDP_PORT"])
+        notes = " ".join(check["notes"])
+        self.assertIn("The old containers use other voice ports than 7881 and 7882.", notes)
+        self.assertIn("publish the same port numbers on both sides in compose.override.yaml", notes)
+        self.assertNotIn("789", json.dumps(check))
+        self.move()
+        settings = (self.container / "fluxer.env").read_text()
+        self.assertNotIn("FLUXER_LIVEKIT_TCP_PORT", settings)
+        self.assertNotIn("FLUXER_LIVEKIT_UDP_PORT", settings)
+        self.assertEqual(self.move_record()["left_out_settings"],
+                         CHECK_LEFT_OUT + ["FLUXER_LIVEKIT_TCP_PORT", "FLUXER_LIVEKIT_UDP_PORT", "FLUXER_RETIRED_SETTING"])
+        # The usual ports need nothing.
+        self.undo()
+        self.set_classic_env("FLUXER_LIVEKIT_TCP_PORT", "7881")
+        self.set_classic_env("FLUXER_LIVEKIT_UDP_PORT", "'7882'")
+        check = self.move_check()
+        self.assertEqual((check["copied_settings"], check["left_out_settings"]), (CHECK_COPIED, CHECK_LEFT_OUT))
+        self.assertNotIn("voice ports", " ".join(check["notes"]))
+
     def test_array_disk_gets_a_note(self):
         data = self.mnt / "disk1/appdata/fluxer-data"
         check = self.move_check(data)
@@ -346,6 +372,9 @@ class MoveTests(MoveTestCase):
                                         "left_out_settings": MOVE_LEFT_OUT})
         self.assertEqual(info["tunnel_route"], {"service": "HTTP", "url": "fluxer:8080"})
         self.assertEqual(info["auto_upgrade"], {"enabled": True, "last_attempt": None})
+        # The moved data has its admin account, so fluxerd no longer gives a setup token.
+        self.assertEqual(self.failure("setup_token").stderr, "The admin account exists, so the setup token no longer works. "
+                                                             "Sign in with that account.\n")
         status = self.success("status").stdout
         self.assertIn("Finish the move in Settings > Fluxer when you have checked your instance.", status)
         self.assert_no_values(json.dumps(info) + status + json.dumps(record) + json.dumps(operation))
@@ -436,8 +465,13 @@ class MoveTests(MoveTestCase):
         self.assertEqual(len(self.backup_ids()), 2)
 
     def test_unhealthy_fluxer_rolls_back(self):
-        self.scenario(health={BUNDLED_IMAGE: "unhealthy"})
+        self.scenario(health={BUNDLED_IMAGE: "unhealthy"},
+                      image_logs={BUNDLED_IMAGE: "[error] api: the database migration 2026_11_30 failed\n"})
         result = self.move(ok=False)
+        # docker compose down deletes the container and its log, so the plugin log keeps the end of it first.
+        self.assertRegex(result.stdout, rf"{DATED} Move: The last lines of the log of Fluxer {BUNDLED} in the single "
+                                        r"container follow\.\n\[error\] api: the database migration 2026_11_30 failed\n")
+        self.assertLess(result.stdout.index("migration 2026_11_30"), result.stdout.index("Move: Removing the new containers."))
         self.assertNotIn("fluxer", self.docker_state()["containers"], "The rollback removes the new containers")
         self.assertEqual(self.events("down"), [{"kind": "down", "volumes": False, "classic_running": 0}])
         self.assertEqual(len(self.aside("failed")), 1)

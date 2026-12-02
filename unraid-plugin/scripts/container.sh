@@ -27,7 +27,8 @@ container_backup_pattern='^fluxer-[a-z0-9.-]+-([0-9]{8})-([0-9]{6})(-([0-9]+))?\
 container_archive_pattern='^/var/lib/fluxer/backups/[A-Za-z0-9._-]+\.tar\.zst$'
 container_restore_hint='go back to the backup from before the upgrade with fluxerd restore '
 container_plugin_backups_kept=3
-# Fluxer needs this much free space in the data folder for an upgrade, in KiB.
+# Fluxer needs this much free space in the data folder for an upgrade, in KiB, on top of the room for the
+# database backup that it makes before a newer release starts on older data.
 container_upgrade_space=2097152
 container_busy_message='Another Fluxer operation is in progress. Wait for it to finish.'
 container_interrupted_message='The move stopped before it finished. Select Undo the move in Settings > Fluxer.'
@@ -198,6 +199,15 @@ container_folder_empty() {
 
 # Succeeds when the path is the folder or inside it.
 container_path_inside() { [[ "$1" == "$2" || "$1" == "$2/"* ]]; }
+
+# Prints the size of the files in a folder in KiB, as fluxerd counts it: the file sizes, not the blocks
+# that a compressed file system uses.
+container_size_kib() {
+  local size
+  size=$( { du -s --apparent-size -k -- "$1" 2>/dev/null || true; } | awk 'NR == 1 { print $1 }')
+  [[ "$size" =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$size"
+}
 
 # Succeeds when the path is the folder or inside it, also when one of them reaches the same folder
 # through a user share, as /mnt/user/appdata/x reaches /mnt/cache/appdata/x.
@@ -859,6 +869,15 @@ container_wait_healthy() {
   [[ $(container_fluxer_state) == 'running healthy' ]]
 }
 
+# Writes the end of the log of the fluxer container to the plugin log. fluxerd reports why it did not start
+# only there, and Docker deletes that log with the container. Usage: container_save_fluxer_log NAME
+container_save_fluxer_log() {
+  [[ $(container_fluxer_state) != 'missing '* ]] || return 0
+  container_log "$operation_label" "The last lines of the log of $1 follow."
+  container_logged docker logs --tail 200 fluxer || true
+  return 0
+}
+
 # Records that Fluxer reached healthy once. An empty data folder then means a missing disk.
 container_mark_initialized() {
   [[ -f "$container_initialized_file" ]] || container_mark "$container_initialized_file" || true
@@ -922,10 +941,21 @@ container_stop() {
 
 # Prints the first line of the setup token for the first admin account.
 container_setup_token() {
-  local token
+  local token error_file error code=0
   container_require_layout
   container_running || fail 'Start Fluxer before you show the setup token.'
-  token=$(docker exec fluxer fluxerd setup-token 2>/dev/null) || fail 'Fluxer did not return a setup token. Check that Fluxer is healthy, then retry.'
+  # fluxerd says on standard error why it has no token. That text holds no secret.
+  error_file=$(mktemp) || fail 'Cannot read the setup token.'
+  token=$(docker exec fluxer fluxerd setup-token 2>"$error_file") || code=$?
+  error=$(head -c 4096 -- "$error_file" 2>/dev/null) || error=''
+  rm -f -- "$error_file"
+  if (( code != 0 )); then
+    # After the first admin account exists, fluxerd refuses on purpose. A moved instance always has one.
+    if [[ "$error" == *'no longer works'* ]]; then
+      fail 'The admin account exists, so the setup token no longer works. Sign in with that account.'
+    fi
+    fail 'Fluxer did not return a setup token. Check that Fluxer is healthy, then retry.'
+  fi
   token=${token%%$'\n'*}
   token=${token%$'\r'}
   [[ -n "$token" ]] || fail 'Fluxer did not return a setup token. Check that Fluxer is healthy, then retry.'
@@ -1137,6 +1167,8 @@ container_upgrade_cleanup() {
     operation_failure="$operation_failure Cannot put back the settings of Fluxer $container_upgrade_from. Check .env.previous in $container_dir."
     return 0
   fi
+  # Going back replaces the container of the new release, and Docker deletes its log with it.
+  container_save_fluxer_log "Fluxer $container_upgrade_target"
   container_log "$operation_label" "Going back to Fluxer $container_upgrade_from."
   container_logged docker compose up -d
   if container_wait_healthy 600; then
@@ -1169,7 +1201,7 @@ container_upgrade_failure_cleanup() {
 
 # Usage: container_release_upgrade TARGET [REQUEST_ID [scheduled]]
 container_release_upgrade() {
-  local target=$1 request_id=${2:-} label=Upgrade free previous_image previous_cloudflared nas
+  local target=$1 request_id=${2:-} label=Upgrade free database need previous_image previous_cloudflared nas
   local scheduled=false
   if [[ "${3:-}" == scheduled ]]; then scheduled=true; label='Scheduled upgrade'; fi
   container_upgrade_applied=false
@@ -1191,8 +1223,15 @@ container_release_upgrade() {
   container_check
   container_check_config
   free=$(upgrade_free_space "$container_data") || fail 'Cannot check the free space in the data folder.'
-  (( free >= container_upgrade_space )) ||
-    fail "The data folder needs at least 2 GiB of free space for the upgrade. Only $(( free / 1048576 )) GiB is free. Free up space, then retry."
+  # Before the new release starts, fluxerd backs up the database into the data folder. It refuses to start
+  # unless 2.2 times the size of the database is free there, counted like its own check of the file sizes.
+  database=0
+  if [[ -d "$container_data/postgres" ]]; then
+    database=$(container_size_kib "$container_data/postgres") || fail 'Cannot measure the database in the data folder.'
+  fi
+  need=$(( container_upgrade_space + (database * 22 + 9) / 10 ))
+  (( free >= need )) ||
+    fail "The data folder needs at least $(( (need + 1048575) / 1048576 )) GiB of free space for the upgrade. Only $(( free / 1048576 )) GiB is free. Free up space, then retry."
   previous_image=$(env_value FLUXER_IMAGE .env) || previous_image=''
   previous_cloudflared=$(env_value CLOUDFLARED_IMAGE .env) || previous_cloudflared=''
   nas=$(env_value FLUXER_NAS_IP .env) || fail 'Cannot read the NAS LAN address in .env.'

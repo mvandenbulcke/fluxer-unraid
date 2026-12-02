@@ -624,6 +624,22 @@ class CheckStartStopTests(ContainerTestCase):
         self.scenario(setup_token="")
         self.failure("setup_token", message="Fluxer did not return a setup token.")
 
+    def test_setup_token_after_the_first_admin_says_to_sign_in(self):
+        self.setup_instance(start=True)
+        admin = "The admin account exists, so the setup token no longer works. Sign in with that account."
+        for progress in ("admin", "done"):
+            with self.subTest(progress=progress):
+                self.scenario(setup_progress=progress)
+                result = self.failure("setup_token")
+                self.assertEqual(result.stderr, admin + "\n")
+        self.scenario(setup_progress=None)
+        # A restored backup has its admin account.
+        chosen = self.write_backup(backup_name("20261201-030000"))
+        self.success("backup_restore", f"data/{chosen.name}")
+        self.assertEqual(self.failure("setup_token").stderr, admin + "\n")
+        self.success("stop")
+        self.failure("setup_token", message="Start Fluxer before you show the setup token.")
+
     def test_classic_setup_token_comes_from_the_classic_settings(self):
         self.classic_project()
         self.assertEqual(self.success("setup_token").stdout, "classic-setup-token-value\n")
@@ -999,6 +1015,35 @@ class UpgradeTests(ContainerTestCase):
         self.upgrade(ok=False)
         self.assertIn(f"Fluxer {OLD_RELEASE} did not become healthy, and the restore of the backup before the upgrade, "
                       f"{archive.rsplit('/', 1)[1]}, failed.", self.operation_file()["message"])
+
+    def test_upgrade_needs_room_for_the_database_backup_of_fluxerd(self):
+        # fluxerd backs up the database before the new release starts, and needs 2.2 times its size free.
+        postgres = self.data / "postgres/base"
+        postgres.mkdir(parents=True)
+        with open(postgres / "16384", "wb") as stream:
+            stream.truncate(1024 ** 3)
+        self.env.update(FAKE_FREE_PATH=str(self.data), FAKE_FREE_KIB=str(int(2.1 * 1024 * 1024)))
+        self.assert_refused((BUNDLED, REQUEST_ID), "The data folder needs at least 5 GiB of free space for the upgrade. "
+                                                   "Only 2 GiB is free. Free up space, then retry.")
+        self.assertEqual(self.container_state()["image"], OLD_IMAGE)
+        self.env["FAKE_FREE_KIB"] = str(5 * 1024 * 1024)
+        self.upgrade()
+        self.assertEqual(self.container_state()["image"], BUNDLED_IMAGE)
+
+    def test_failed_release_leaves_its_log_in_the_plugin_log(self):
+        # The database grows while the new image downloads, so fluxerd refuses to start the new release.
+        self.env.update(FAKE_FREE_PATH=str(self.data), FAKE_FREE_KIB=str(3 * 1024 * 1024))
+        self.scenario(grow_database_at_pull=int(1.5 * 1024 ** 3))
+        result = self.upgrade(ok=False)
+        refusal = f"the backup before the upgrade from Fluxer {OLD_RELEASE} to {BUNDLED} failed, so Fluxer did not start"
+        self.assertRegex(result.stdout, rf"{DATED} Upgrade: The last lines of the log of Fluxer {BUNDLED} follow\.\n"
+                                        rf"\[error\] {re.escape(refusal)}: backup: /var/lib/fluxer/backups has ")
+        self.assertLess(result.stdout.index(refusal), result.stdout.index(f"Going back to Fluxer {OLD_RELEASE}."))
+        self.assertEqual(self.operation_file()["message"], f"Fluxer {BUNDLED} did not become healthy. Fluxer {OLD_RELEASE} "
+                                                           "runs again. The database was not restored.")
+        # Going back recreated the container, and Docker deleted the log of the new release with it.
+        self.assertEqual(self.container_state()["image"], OLD_IMAGE)
+        self.assertNotIn(refusal, self.container_state().get("log", ""))
 
     def test_upgrade_waits_for_the_lock(self):
         self.hold_lock()

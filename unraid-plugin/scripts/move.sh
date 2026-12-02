@@ -154,12 +154,13 @@ move_setting_skipped() {
 # Compares the old .env with the defaults in the bundled classic .env.example. Sets move_copied_settings
 # and move_left_out_settings to setting names, and move_setting_values to the values that the move copies.
 move_classify_settings() {
-  local example="$upgrade_bundle/.env.example" line key value
+  local example="$upgrade_bundle/.env.example" line key value port
   local -A defaults=() values=() quotes=()
   local -a order=()
   move_copied_settings=()
   move_left_out_settings=()
   move_setting_values=()
+  move_voice_ports_changed=false
   [[ -f "$example" && ! -L "$example" && -f "$project_dir/.env" ]] || return 1
   # Optional settings appear as "# KEY=" lines. Their default is empty.
   while IFS= read -r line || [[ -n "$line" ]]; do
@@ -186,6 +187,16 @@ move_classify_settings() {
     if move_setting_skipped "$key" "$value"; then continue; fi
     # A setting without a default is unset, which Compose passes on as empty.
     [[ "$value" != "${defaults[$key]-}" ]] || continue
+    # compose.yaml publishes the voice ports 7881 and 7882 only. LiveKit on other ports would get no calls.
+    if [[ "$key" == FLUXER_LIVEKIT_TCP_PORT || "$key" == FLUXER_LIVEKIT_UDP_PORT ]]; then
+      port=7881
+      if [[ "$key" == FLUXER_LIVEKIT_UDP_PORT ]]; then port=7882; fi
+      if [[ -n "$value" && "$value" != "$port" ]]; then
+        move_left_out_settings+=("$key")
+        move_voice_ports_changed=true
+      fi
+      continue
+    fi
     # fluxer.env cannot hold a single quote or a line break. Compose replaced a $ outside single quotes
     # with another value, so the text in .env is not what Fluxer used.
     if [[ "$key" =~ ^FLUXER_[A-Z0-9_]+$ && "$value" != *"'"* && "$value" != *$'\r'* &&
@@ -310,6 +321,7 @@ move_evaluate() {
   move_space_free=''
   move_copied_settings=()
   move_left_out_settings=()
+  move_voice_ports_changed=false
   if container_read_bundle; then
     move_target=$bundled_release
   else
@@ -383,6 +395,9 @@ move_evaluate() {
   move_notes+=('The old containers and their data stay until you select Finish the move, so you can undo the move until then.')
   if (( ${#move_left_out_settings[@]} > 0 )); then
     move_notes+=('Some settings are not copied. Add the ones that you still need to fluxer.env after the move.')
+  fi
+  if [[ "$move_voice_ports_changed" == true ]]; then
+    move_notes+=('The old containers use other voice ports than 7881 and 7882. The single container uses TCP 7881 and UDP 7882, so forward these ports to the NAS in your router after the move. To keep your ports, add FLUXER_LIVEKIT_TCP_PORT and FLUXER_LIVEKIT_UDP_PORT to fluxer.env and publish the same port numbers on both sides in compose.override.yaml.')
   fi
   note=$(data_location_note "$data")
   if [[ -n "$note" ]]; then move_notes+=("${note%$'\n'}"); fi
@@ -657,6 +672,8 @@ move_failure_cleanup() {
   if [[ -d "$container_dir" && ! -L "$container_dir" ]]; then
     rm -f -- "$container_dir/compose.move.yaml" "$container_autostart_file"
     if [[ -f "$container_dir/compose.yaml" && -f "$container_dir/.env" ]]; then
+      # docker compose down deletes the log of the new container, which says why Fluxer did not start.
+      if [[ "$operation_phase" == starting ]]; then container_save_fluxer_log "Fluxer $move_target in the single container"; fi
       container_log "$operation_label" 'Removing the new containers.'
       if ! (cd -- "$container_dir" && check_container_dir_entered && container_logged docker compose down); then
         notes+=' The new containers could not be removed. Remove fluxer and fluxer-cloudflared in the Docker tab.'
