@@ -256,7 +256,7 @@ A plugin update replaces the management code. It waits up to 60 seconds for a ru
 
 A plugin update can bundle a newer Fluxer release. Use **Upgrade Fluxer** or enable automatic upgrades to apply it. See [Upgrade the Fluxer application](#upgrade-the-fluxer-application).
 
-A plugin update can also pin a newer cloudflared image. The next **Start Fluxer** or automatic start uses it. Start sets `CLOUDFLARED_IMAGE` in `.env`, writes `Start: Updated cloudflared to` with the image to the log, and Docker Compose creates `fluxer-cloudflared` again. The tunnel is down for a few seconds while it starts. **Upgrade Fluxer** also installs the new image.
+A plugin update can also pin a newer cloudflared image. The next **Start Fluxer** or automatic start uses it. Start downloads the image, sets `CLOUDFLARED_IMAGE` in `.env`, writes `Start: Updated cloudflared to` with the image to the log, and Docker Compose creates `fluxer-cloudflared` again. The tunnel is down for a few seconds while it starts. When the download fails, as at a start without internet access, Fluxer starts with the old image, and the next Start tries again. **Upgrade Fluxer** also installs the new image.
 
 CA Auto Update Applications can install a newer published plugin package when Fluxer is selected for plugin updates. With automatic upgrades on, Fluxer can apply the bundled release at the first 04:00 check after CA installs the package. CA installs a release only after its configured delay. [CA plugin updater](https://github.com/Squidly271/ca.update.applications/blob/master/source/ca.update.applications/usr/local/emhttp/plugins/ca.update.applications/scripts/updateApplications.php#L62-L98)
 

@@ -63,7 +63,7 @@ The single container and the classic layout pin cloudflared separately:
 - For the single container, set `cloudflared` in `release.json`. Get the index digest with `docker buildx imagetools inspect cloudflare/cloudflared:2026.10.3`, using the new tag.
 - For classic installs, change `compose.ingress.yml` as in [Update the proxy images](#update-the-proxy-images).
 
-New setups and moves use the new cloudflared image at once. Existing single container installs get it at their next **Start Fluxer**, automatic start, or **Upgrade Fluxer**. Start sets `CLOUDFLARED_IMAGE` in `.env` and logs one line, and Docker Compose then creates `fluxer-cloudflared` again. A cloudflared bump does not need a new Fluxer release.
+New setups and moves use the new cloudflared image at once. Existing single container installs get it at their next **Start Fluxer**, automatic start, or **Upgrade Fluxer**. Start downloads the image, sets `CLOUDFLARED_IMAGE` in `.env` and logs one line, and Docker Compose then creates `fluxer-cloudflared` again. Without the download, Fluxer starts with the old image. A cloudflared bump does not need a new Fluxer release.
 
 ## Prepare a Fluxer upgrade
 

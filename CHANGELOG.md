@@ -26,7 +26,7 @@ New installs now run Fluxer in its official single container. Classic installs, 
 
 - **Upgrade Fluxer** needs 2 GiB plus about 2.2 times the size of the database free in the data folder, for the backup that Fluxer makes before a newer release starts, and names the GiB it needs. It downloads the bundled release while Fluxer runs, then starts it and waits up to 20 minutes. When the new release does not become healthy, the plugin goes back to the previous release. When Fluxer's log asks for it, it also restores the backup that Fluxer made before the upgrade.
 - Automatic upgrades run at 04:00 NAS time when Fluxer runs and the bundled release is newer. They do not retry a release that failed.
-- A plugin update that pins a newer cloudflared image reaches existing installs at the next Start. Start sets `CLOUDFLARED_IMAGE` in `.env`, logs one line, and Docker Compose creates `fluxer-cloudflared` again. **Upgrade Fluxer** logs the change too.
+- A plugin update that pins a newer cloudflared image reaches existing installs at the next Start. Start downloads the image, sets `CLOUDFLARED_IMAGE` in `.env`, logs one line, and Docker Compose creates `fluxer-cloudflared` again. When the download fails, Fluxer starts with the old image. **Upgrade Fluxer** logs the change too.
 - **Backups** sets Fluxer's own schedule: daily, weekly, or off, and how many backups to keep. The default is daily at 03:00 UTC, keeping 7.
 - **Back up now** saves a backup at once. The plugin keeps its own 3 newest backups.
 - The plugin can copy the backups to a folder on another disk each day, two hours after the backup hour, and keeps the newest copies.
