@@ -109,6 +109,8 @@ The plugin cannot change the route for you. Fluxer is offline until you change i
 4. Clear **Origin Server Name** if it is set. It applies to HTTPS only.
 5. Save the route.
 
+You can also add a second route for the same domain with `http://fluxer:8080` and drag it above the old route. Cloudflare sends each request to the first route that matches, so the old route stops getting traffic. Keep it below the new one until you finish the move. If you undo the move, put the old route back on top. Delete it after **Finish the move**.
+
 | Setting | Before the move | After the move |
 | --- | --- | --- |
 | Service | `https://traefik:443` | `http://fluxer:8080` |
@@ -132,10 +134,11 @@ Select **Finish the move** in the **Finish the move** box and confirm. Fluxer mu
 
 Finish does this:
 
+- It first saves a backup of Fluxer in the single container, like **Back up now**. Fluxer shows a maintenance page while it copies. If the backup fails, Finish stops and changes nothing else, so you can still undo the move.
 - It removes the old containers and their network with `docker compose down`. When every Docker volume of the old project binds a folder, it also removes those volume entries. The folders and files stay. Otherwise it keeps the volumes and names them in the log.
 - It removes the Docker images that only the old containers used.
 - It renames `/mnt/user/appdata/fluxer/.env` to `.env.moved`, so the plugin no longer sees a classic install.
-- It deletes the import archive from the `backups` folder of the data folder.
+- It deletes the import archive from the `backups` folder of the data folder. The backup from the first step replaces it.
 
 The result says "The move is finished. The old files stay in /mnt/user/appdata/fluxer and /mnt/user/appdata/fluxer-upgrades. Delete them when you no longer need them, and delete the Cloudflare DNS token you made for Traefik." After this, you cannot undo the move.
 

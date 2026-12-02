@@ -37,7 +37,7 @@ New installs now run Fluxer in its official single container. Classic installs, 
 - **Check the move** lists what stops the move, the space it needs, and the settings it copies to `fluxer.env` or leaves out. It changes nothing.
 - The move leaves out `FLUXER_LIVEKIT_TCP_PORT` and `FLUXER_LIVEKIT_UDP_PORT` when they differ from 7881 and 7882, the voice ports that the single container publishes. The check then says to forward 7881 and 7882, or how to keep the old ports.
 - **Move Fluxer** downloads and checks the new release while the old containers run. It then stops them, saves a complete backup in `fluxer-upgrades`, copies the data with `fluxerd import`, restores it in the single container, and starts Fluxer. A failed step removes the new containers, puts the new data folder aside, and starts the old containers again.
-- **Finish the move** removes the old containers and their images, and renames the old `.env` to `.env.moved`. The old files stay until you delete them.
+- **Finish the move** first saves a backup of the moved instance, then removes the old containers and their images, and renames the old `.env` to `.env.moved`. If the backup fails, the old containers stay. The old files stay until you delete them.
 - **Undo the move** starts the old containers again, before you finish or after a move that a reboot stopped. Like Start, it first refuses an old project folder that other users can change, and shows the command that fixes it. A failed move starts the old containers again only when other users cannot change that folder.
 - You change the Cloudflare route from HTTPS `traefik:443` to HTTP `fluxer:8080` yourself. Search starts empty after the move, so reindex it once in the admin panel.
 

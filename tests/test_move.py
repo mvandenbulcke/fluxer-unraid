@@ -545,6 +545,13 @@ class FinishTests(MoveTestCase):
         self.assertFalse((self.project / ".env").exists())
         self.assertTrue((self.project / ".env.moved").is_file())
         self.assertFalse((self.data / "backups" / ARCHIVE).exists())
+        saved = self.events("backup")
+        self.assertEqual([event["reason"] for event in saved], ["unraid"],
+                         "Finish saves a backup before it deletes the import archive")
+        self.assertTrue((self.data / "backups" / saved[0]["name"]).is_file())
+        self.assertIn(f"Finish move: Saved the backup {saved[0]['name']}.", result.stdout)
+        self.assertLess(result.stdout.index("Saved the backup"), result.stdout.index("Removed the old containers"))
+        self.assertEqual(self.info()["backups"]["list"][0]["id"], f"data/{saved[0]['name']}")
         self.assertEqual(len(self.backup_ids()), 1, "The backup from before the move stays")
         message = (f"The move is finished. The old files stay in {self.project} and {self.upgrades}. Delete them when "
                    "you no longer need them, and delete the Cloudflare DNS token you made for Traefik.")
@@ -575,6 +582,19 @@ class FinishTests(MoveTestCase):
         self.assertIn("Finish move: Removed the old containers. These Docker volumes stay, because they are not bind "
                       "volumes: fluxer_meilisearch-data.", result.stdout)
         self.assertIn("fluxer_meilisearch-data", self.docker_state()["volumes"])
+
+    def test_finish_keeps_the_old_containers_when_the_backup_fails(self):
+        self.scenario(backup_fail="error")
+        self.finish(ok=False)
+        self.assertEqual(self.operation_file()["message"],
+                         "The backup failed, so the old containers stay and you can still undo the move. "
+                         "Fluxer could not make the backup. See /var/log/fluxer-unraid.log.")
+        self.assertEqual(self.events("classic_down"), [])
+        self.assertTrue(self.classic_containers(), "The old containers stay")
+        self.assertTrue((self.project / ".env").exists())
+        self.assertTrue((self.data / "backups" / ARCHIVE).exists(), "The import archive stays")
+        self.assertEqual(self.move_record()["state"], "moved")
+        self.assertEqual(self.notifications()[-1][3], "Fluxer finish move failed")
 
     def test_finish_needs_a_healthy_fluxer(self):
         self.set_container("fluxer", health="unhealthy")

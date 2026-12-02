@@ -809,6 +809,14 @@ move_finish() {
   compose_available || fail 'Install Compose Manager Plus to manage Fluxer.'
   move_redact_classic
   record=$(container_read_json "$container_move_file")
+  # Finish deletes the import archive, which is the only backup in the data folder until Fluxer's first
+  # scheduled backup. Save a backup of the moved data first, and keep the old containers if that fails.
+  container_data=$(env_value FLUXER_DATA_FOLDER "$container_dir/.env" 2>/dev/null) || container_data=''
+  [[ "$container_data" == /?* && -d "$container_data" ]] ||
+    fail 'The data folder is missing. Check that its pool or disk is mounted.'
+  operation_set_phase backing_up 'Saving a backup of Fluxer in the single container. Fluxer shows a maintenance page while it copies.'
+  container_make_backup || fail "The backup failed, so the old containers stay and you can still undo the move. $container_backup_error"
+  container_log "$operation_label" "Saved the backup $container_backup_file."
   operation_set_phase removing 'Removing the old containers.'
   if [[ -f "$project_dir/.env" && ! -L "$project_dir/.env" ]]; then
     classic_data=$(env_value FLUXER_DATA_DIR "$project_dir/.env") || classic_data="$project_dir/data"
