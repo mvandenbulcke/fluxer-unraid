@@ -11,7 +11,7 @@ import unittest
 
 # Lets this module run alone by path, as in python3 -m unittest tests/test_unraid_restore.py.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import MANAGED_FILES, SOURCE, TARGET, UnraidUpgradeFixture  # noqa: E402
+from fixtures import DATED, MANAGED_FILES, SECRETS, SOURCE, TARGET, UnraidUpgradeFixture  # noqa: E402
 
 
 OLDER = "backup-Abc123"
@@ -260,6 +260,50 @@ class UnraidRestoreTests(UnraidUpgradeFixture, unittest.TestCase):
         self.assertEqual(stat.S_IMODE(saved_current.parent.stat().st_mode), 0o700)
         self.assertFalse((self.backups / "pending").exists())
 
+    def test_restore_writes_dated_start_and_end_lines_to_the_log(self):
+        self.active_and_old_backup()
+        source = re.escape(SOURCE)
+        result = self.restore()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(result.stdout, rf"^{DATED}Restore: Started\. Restoring the backup {OLDER} with Fluxer {source}\.\n")
+        self.assertRegex(result.stdout, rf"\n{DATED}Restore: Completed\. Restored the backup {OLDER} with Fluxer {source}\.\n$")
+
+        self.env["FAKE_HEALTH_FAIL"] = "1"
+        result = self.restore()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertRegex(result.stdout, rf"^{DATED}Restore: Started\. Restoring the backup {OLDER} with Fluxer {source}\.\n")
+        self.assertRegex(result.stdout, rf"\n{DATED}Restore: Failed\. The restored release did not start and pass its container health "
+                         r"checks\. Check the preserved project and retry with a complete backup\.\n$")
+        # The status holds the same message without the date.
+        self.assertTrue(self.restore_info()["message"].startswith("The restored release did not start"))
+
+    def test_restore_refused_before_it_saves_a_status_writes_a_failure_line(self):
+        self.active_and_old_backup()
+        self.backups.chmod(0o755)
+        result = self.restore()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertRegex(result.stdout, rf"^{DATED}Restore: Started\. Restoring the backup {OLDER} with Fluxer {re.escape(SOURCE)}\.\n")
+        self.assertRegex(result.stdout, rf"\n{DATED}Restore: Failed\. The backup directory must belong to the administrator and use mode 700\.\n$")
+        self.assertFalse((self.backups / "restore-status.json").exists())
+        self.assertEqual(self.upgrade_commands(), [])
+
+    def test_docker_output_hides_the_secrets_of_the_backup_and_the_replaced_project(self):
+        self.active_and_old_backup()
+        # The live project uses newer secrets than the backup. The log hides both.
+        (self.project / "secrets/cloudflare-dns-token").write_bytes(b"rotated-test-dns-token")
+        env = self.project / ".env"
+        env.write_bytes(env.read_bytes().replace(b"private-test-database-key", b"rotated-test-database-key"))
+        secrets = (*SECRETS, "rotated-test-dns-token", "rotated-test-database-key")
+        self.env["FAKE_COMPOSE_ECHO"] = "compose echoed " + " ".join(secrets)
+        result = self.restore()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        hidden = "compose echoed" + " [hidden]" * len(secrets) + "\n"
+        # Both config runs write only their errors. Pull and up, before and after the swap, write both outputs.
+        self.assertEqual(result.stdout.count(hidden), 6, result.stdout)
+        status = self.backups / "restore-status.json"
+        self.assert_no_secrets(result.stdout, result.stderr, status, json.dumps(self.restore_info()), secrets=secrets)
+        self.assertNotIn("compose echoed", status.read_text())
+
     def test_outside_incomplete_and_missing_backups_cannot_restore(self):
         old_backup = self.active_and_old_backup()
         linked = self.backups / "backup-Link00"
@@ -279,14 +323,21 @@ class UnraidRestoreTests(UnraidUpgradeFixture, unittest.TestCase):
         old_backup = self.active_and_old_backup()
         old_files = self.files_under(old_backup)
         current_files = self.files_under(self.project)
-        for failed_stage, flag in (("config", "FAKE_RESTORE_CONFIG_FAIL"), ("pull", "FAKE_PULL_FAIL")):
+        for failed_stage, flag, diagnostic in (
+            ("config", "FAKE_RESTORE_CONFIG_FAIL", "configuration diagnostic includes [hidden]\n"),
+            ("pull", "FAKE_PULL_FAIL", "pull diagnostic includes [hidden]\n"),
+        ):
             with self.subTest(stage=failed_stage):
                 self.docker_log.unlink(missing_ok=True)
                 self.env[flag] = "1"
                 try:
-                    self.assertNotEqual(self.restore().returncode, 0)
+                    result = self.restore()
+                    self.assertNotEqual(result.returncode, 0)
                 finally:
                     del self.env[flag]
+                # The log shows the Docker diagnostic without the secret that it repeats.
+                self.assertIn(diagnostic, result.stdout)
+                self.assertRegex(result.stdout, rf"\n{DATED}Restore: Failed\. [^\n]+\n$")
                 observed = self.upgrade_commands()
                 self.assertIn(failed_stage, observed)
                 self.assertNotIn("stop", observed)
