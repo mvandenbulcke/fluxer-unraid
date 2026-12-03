@@ -31,7 +31,7 @@ Do not describe operator reports as maintainer tests.
 
 ## Checks
 
-Run the [required checks](CONTRIBUTING.md#required-checks) before you open a pull request. The test suite takes about a minute.
+Run the [required checks](CONTRIBUTING.md#required-checks) before you open a pull request. The full test suite takes about 10 minutes on one core.
 Changes to runtime behavior also need a test on an Unraid 7 system. Claude cannot do that test.
 Say in the pull request which Unraid tests are still open, and record them in the [test record](docs/manual-deployment.md#checks).
 
@@ -45,3 +45,11 @@ The review runs one time for each pull request from this repository. It stops wh
 Both workflows need the Claude GitHub app (<https://github.com/apps/claude>) on the repository. Without the app, the job fails.
 They also need the `CLAUDE_CODE_OAUTH_TOKEN` repository secret. Without the secret, they skip Claude and show a notice.
 On a pull request, the action puts the base branch copy of this file in the working tree. The workflow tells Claude to start from the pull request copy.
+
+The `claude-shepherd.yml` workflow keeps open pull requests moving. It does not approve or merge a pull request.
+When CI fails on a pull request, Claude fixes the cause and pushes. It does this one time for each push by a person, and marks the commit with `Shepherd: ci-fix`.
+When the Claude review posts findings, Claude fixes the correct ones and answers each thread. It skips the findings when another person commented on the pull request.
+Every day, Claude merges `main` into each pull request that has a merge conflict. When a merge needs a person, it adds a comment and the `shepherd-needs-person` label. Remove the label to let it try again.
+The shepherd cannot change files in `.github/workflows`. It uses the pull request copy of this file.
+The shepherd works only on pull requests that the owner opened from this repository. Add the `no-shepherd` label to stop it on a pull request.
+Claude can use only the listed commands. The tests run code that Claude can change, so this list is not a security boundary.
