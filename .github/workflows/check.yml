@@ -33,21 +33,21 @@ jobs:
           python3 --version
       - name: Check shell scripts
         run: |
-          for script in setup.sh set-tokens.sh start.sh unraid-plugin/scripts/* unraid-plugin/event/docker_started; do
+          for script in setup.sh set-tokens.sh start.sh unraid-plugin/scripts/* unraid-plugin/event/*; do
             bash -n "$script"
           done
       - name: Check for bare return statements
         run: |
           # Bash 5.2 gives a bare return in a trap the status from before the trap.
           if grep -nE '(^|[;&|{(]|\bthen|\bdo|\belse)[[:space:]]*return[[:space:]]*($|[;&|})#])' \
-            setup.sh set-tokens.sh start.sh unraid-plugin/scripts/* unraid-plugin/event/docker_started; then
+            setup.sh set-tokens.sh start.sh unraid-plugin/scripts/* unraid-plugin/event/*; then
             echo '::error::Return an explicit status, such as return 0 or return 1.'
             exit 1
           fi
       - name: Run ShellCheck
         run: |
           pipx run --spec shellcheck-py==0.11.0.1 shellcheck \
-            setup.sh set-tokens.sh start.sh unraid-plugin/scripts/* unraid-plugin/event/docker_started
+            setup.sh set-tokens.sh start.sh unraid-plugin/scripts/* unraid-plugin/event/*
       - name: Check whitespace
         # The upstream license text ends with a blank line.
         run: git diff --check "$(git hash-object -t tree /dev/null)" HEAD -- . ':!LICENSE'

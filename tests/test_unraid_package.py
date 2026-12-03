@@ -60,6 +60,8 @@ FIXTURE_FILES = {
     "unraid-plugin/include/lib.php": b"<?php\n",
     "unraid-plugin/scripts/fluxerctl": b"#!/bin/bash\nexit 0\n",
     "unraid-plugin/event/docker_started": b"#!/bin/bash\nexit 0\n",
+    "unraid-plugin/event/stopping": b"#!/bin/bash\nexit 0\n",
+    "unraid-plugin/event/stopping_docker": b"#!/bin/bash\nexit 0\n",
     "unraid-plugin/images/fluxer.svg": b'<svg xmlns="http://www.w3.org/2000/svg"/>\n',
     "unraid-plugin/container/release.json": json.dumps({
         "release": "2026.1201.184727",
@@ -435,8 +437,8 @@ class UnraidPackageTests(unittest.TestCase):
         self.build_successfully()
         with tarfile.open(self.output / ARCHIVE_NAME, "r:gz") as archive:
             for relative in (
-                "scripts/fluxerctl", "event/docker_started", "bundle/setup.sh",
-                "bundle/set-tokens.sh", "bundle/start.sh",
+                "scripts/fluxerctl", "event/docker_started", "event/stopping", "event/stopping_docker",
+                "bundle/setup.sh", "bundle/set-tokens.sh", "bundle/start.sh",
             ):
                 with self.subTest(relative=relative):
                     self.assertEqual(archive.getmember(str(PREFIX / relative)).mode, 0o755)
@@ -575,10 +577,29 @@ class UnraidPackageTests(unittest.TestCase):
                         path = path.parent
                         path.rmdir()
 
+    def test_docker_stop_hook_stops_fluxer_in_the_foreground_with_a_time_limit(self):
+        # Unraid waits for each stopping_docker hook, then stops Docker. A hook in the background would let Docker
+        # stop first. The time limit keeps a stuck stop from holding up the array stop.
+        hook = (ROOT / "unraid-plugin/event/stopping_docker").read_text()
+        commands = [line for line in hook.splitlines() if "fluxerctl" in line and not line.startswith("#")]
+        self.assertEqual(len(commands), 1)
+        self.assertRegex(commands[0], r"^timeout --kill-after=\d+ \d+ /usr/local/emhttp/plugins/fluxer/scripts/fluxerctl "
+                                      r"docker_stopping >> /var/log/fluxer-unraid.log 2>&1 < /dev/null$")
+        start = (ROOT / "unraid-plugin/event/docker_started").read_text()
+        self.assertIn("fluxerctl autostart", start)
+        self.assertTrue(start.rstrip().endswith("&"), "Automatic start waits for the network, so it runs in the background")
+
+    def test_array_stop_hook_notes_the_time_where_the_docker_stop_reads_it(self):
+        # The stop of Fluxer subtracts the time that the array stop used before it, such as for VMs.
+        controller = (ROOT / "unraid-plugin/scripts/fluxerctl").read_text()
+        path = re.search(r"\$\{FLUXER_ARRAY_STOPPING_FILE:-([^}]+)\}", controller).group(1)
+        hook = (ROOT / "unraid-plugin/event/stopping").read_text()
+        self.assertIn(f"\ndate +%s > {path} 2>/dev/null\nexit 0\n", hook)
+
     def test_shipped_scripts_return_explicit_status_values(self):
         # Bash 5.2 gives a bare return the status from before a trap. Cleanup traps call these functions.
         bare_return = re.compile(r"(?:^|[;&|{(]|\bthen|\belse|\bdo)\s*return\s*(?:$|[;&|)}])")
-        scripts = [*sorted((ROOT / "unraid-plugin/scripts").iterdir()), ROOT / "unraid-plugin/event/docker_started",
+        scripts = [*sorted((ROOT / "unraid-plugin/scripts").iterdir()), *sorted((ROOT / "unraid-plugin/event").iterdir()),
                    ROOT / "setup.sh", ROOT / "set-tokens.sh", ROOT / "start.sh"]
         for script in scripts:
             for number, line in enumerate(script.read_text().splitlines(), 1):

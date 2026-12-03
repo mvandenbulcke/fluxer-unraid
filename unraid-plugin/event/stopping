@@ -1,0 +1,6 @@
+#!/bin/bash
+# Unraid runs this hook when the array begins to stop, also at a reboot or a shutdown. It notes the time, so the
+# stopping_docker hook knows how much of Unraid's shutdown time-out the steps before it used, such as VMs.
+umask 077
+date +%s > /var/run/fluxer-unraid-stopping 2>/dev/null
+exit 0

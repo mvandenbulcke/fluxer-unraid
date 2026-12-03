@@ -21,12 +21,12 @@ Keep the official upstream bundle separate from local packaging changes. `UPSTRE
 Use Bash, Python 3.11 or newer, PHP, jq, OpenSSL, and ShellCheck 0.11 for these checks. Ubuntu 24.04 has bash 5.2, like Unraid 7.0 and 7.1. GitHub runs the same checks there and on the latest Ubuntu.
 
 ```bash
-for script in setup.sh set-tokens.sh start.sh unraid-plugin/scripts/* unraid-plugin/event/docker_started; do
+for script in setup.sh set-tokens.sh start.sh unraid-plugin/scripts/* unraid-plugin/event/*; do
   bash -n "$script" || exit
 done
-shellcheck setup.sh set-tokens.sh start.sh unraid-plugin/scripts/* unraid-plugin/event/docker_started
+shellcheck setup.sh set-tokens.sh start.sh unraid-plugin/scripts/* unraid-plugin/event/*
 ! grep -nE '(^|[;&|{(]|\bthen|\bdo|\belse)[[:space:]]*return[[:space:]]*($|[;&|})#])' \
-  setup.sh set-tokens.sh start.sh unraid-plugin/scripts/* unraid-plugin/event/docker_started
+  setup.sh set-tokens.sh start.sh unraid-plugin/scripts/* unraid-plugin/event/*
 for file in unraid-plugin/include/*.php tests/*.php; do php -l "$file" || exit; done
 python3 -m unittest discover -s tests -v
 python3 tools/build-unraid-plugin.py

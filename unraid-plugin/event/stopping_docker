@@ -1,0 +1,6 @@
+#!/bin/bash
+# Unraid runs this hook when the array stops, also at a reboot or a shutdown, just before it stops Docker.
+# Unraid waits for it, so it runs in the foreground. Unraid itself stops only its template containers.
+umask 077
+timeout --kill-after=10 200 /usr/local/emhttp/plugins/fluxer/scripts/fluxerctl docker_stopping >> /var/log/fluxer-unraid.log 2>&1 < /dev/null
+exit 0
