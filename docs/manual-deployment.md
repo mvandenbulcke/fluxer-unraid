@@ -226,7 +226,7 @@ Local checks cover the upstream archive checksum, script syntax, secret creation
 | Guided upgrade from Fluxer `2026.1114.195738` to `2026.1124.80040` | Passed twice on December 2, 2026. Each run took 63 to 93 seconds, with about one minute offline. |
 | Backup restore | Passed on December 2, 2026. It restored `2026.1114.195738` from the upgrade backup in 93 seconds and kept the replaced project. |
 | Guided upgrade from Fluxer `2026.1102.205049` | Not yet tested on Unraid |
-| Automatic start after Docker starts | Not yet tested on Unraid |
+| Automatic start after Docker starts | Passed for the single container on December 3, 2026, after an array start and after a reboot. Fluxer was healthy within a minute each time. Not yet tested for a classic install. |
 | Backup retention and the daily cleanup | Not yet tested on Unraid |
 | Automatic upgrades and the daily upgrade check | Not yet tested on Unraid |
 | Daily certificate check and alert | Not yet tested on Unraid |
@@ -237,7 +237,7 @@ Local checks cover the upstream archive checksum, script syntax, secret creation
 | Search reindex after the move | **Reindex everything** fails in Fluxer `2026.1201.184727` with "Meilisearch adapter not initialised". A threads reindex on a community's page first works around it. See [Check your instance](moving.md#check-your-instance). |
 | **Undo the move** | Not yet tested on Unraid |
 | Single container setup on a new install, Stop, and automatic start | Not yet tested on Unraid |
-| Stop before Unraid stops Docker, at an array stop and at a reboot | Not yet tested on Unraid. On an Unraid 7.3.4 server, a read of the system scripts, with nothing stopped, showed that Unraid stops only its template containers, then kills Docker after 30 seconds. The notes in its `emhttp_event` script say that Unraid runs plugin `stopping` hooks when the array stop begins, and `stopping_docker` hooks before it stops Docker. Its `rc.local_shutdown` script limits the array stop only at a reboot or a shutdown. Whether a stop of Docker in **Settings > Docker** also runs the hook is not yet known. |
+| Stop before Unraid stops Docker, at an array stop and at a reboot | Passed on December 3, 2026, with a test build of the next release on Unraid 7.3.4, with Fluxer `2026.1201.184727` in the single container. At an array stop from the **Main** page, the stop got 140 seconds. It stopped Fluxer in 3 seconds, before Unraid stopped Docker. At a reboot, the stop saw the shutdown and got 22 seconds, because the steps before it, mostly a VM stop, had used 28 seconds of the 90-second time-out. It stopped Fluxer in 2 seconds. The array stop ended 48 seconds into the time-out, with no forced shutdown. Each time, the database log showed a clean shutdown, automatic start brought Fluxer back, and `/.well-known/fluxer`, `/_ready`, `/`, and `/api/v1/_health` returned HTTP 200. Whether a stop of Docker in **Settings > Docker** also runs the hook is not yet known. |
 | Single container upgrade, scheduled backups, backup copies, and restore | Not yet tested on Unraid |
 
 The public HTTPS setup wizard loads. These public checks passed. On December 2, 2026, the first three also returned HTTP 200 after each Start, upgrade, and restore.
