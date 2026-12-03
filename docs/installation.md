@@ -279,7 +279,7 @@ At a reboot or a shutdown, Unraid forces the shutdown when the whole array stop 
 
 If another Fluxer action runs when the array stops, such as an upgrade, a restore, the move, or a backup, the plugin stops Fluxer anyway. An action that needs Fluxer then fails, and its cleanup can start Fluxer again. So the plugin keeps Fluxer stopped until the action ends, within the same time. Retry the action after the array starts.
 
-It is not yet known whether Unraid also runs this stop when you stop Docker in **Settings > Docker**. Until a test confirms it, select **Stop Fluxer** before you stop Docker there, and **Start Fluxer** after you start Docker again.
+Unraid runs the same stop when you turn Docker off in **Settings > Docker**. Fluxer gets its full 130 seconds there, and automatic start brings it back when you turn Docker on again.
 
 While the array is stopped, the status says "Start the Unraid array to manage Fluxer. Its settings and data stay on the array." and the setup form is hidden.
 
